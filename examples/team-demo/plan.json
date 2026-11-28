@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "project": "D:\\工作区\\coding-hub-team-demo",
+  "taskId": "team-demo-20261128",
+  "goal": "按需求实现区间合并模块并完成测试和只读审查",
+  "tasks": [
+    {
+      "id": "implement",
+      "kind": "implement",
+      "role": "fast_worker",
+      "goal": "读取 requirements.md，实现 intervals.py。尤其注意整数相邻不等于连续数轴区间相交，不得合并 (0,0) 与 (1,1)。保留所有独立测试，只提交 intervals.py。",
+      "dependsOn": [],
+      "inputFiles": ["requirements.md"],
+      "ownedFiles": ["intervals.py"],
+      "checks": [["python", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"]]
+    },
+    {
+      "id": "review",
+      "kind": "review",
+      "role": "fast_worker",
+      "goal": "只读核对需求、实现和独立测试，找出可复现缺陷。符合需求则 approved=true 且 findings=[]，否则 approved=false 并说明问题。不要修改文件或执行命令。",
+      "dependsOn": ["implement"],
+      "inputFiles": ["requirements.md", "intervals.py", "tests/test_intervals.py"],
+      "ownedFiles": [],
+      "checks": []
+    }
+  ]
+}
