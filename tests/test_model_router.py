@@ -729,6 +729,28 @@ class ExecutionTests(unittest.TestCase):
                 for warning in result["warnings"])
         )
 
+    def test_explicit_output_cap_survives_switch_to_unknown_model_limit(self):
+        primary = make_model("primary")
+        secondary = router.replace(primary, name="secondary", max_output_tokens=None)
+        result, request = self.execute(
+            model_map(primary, secondary),
+            [router.ApiRequestError("HTTP 429", status=429), self.response],
+            max_output_tokens_cap=600,
+        )
+        self.assertEqual(
+            [call.kwargs["payload"]["max_output_tokens"] for call in request.call_args_list],
+            [600, 600],
+        )
+        self.assertEqual(result["selected"]["maxOutputTokens"], 600)
+
+    def test_explicit_output_cap_respects_known_limit(self):
+        primary = router.replace(make_model("primary"), max_output_tokens=128)
+        result, request = self.execute(
+            model_map(primary), [self.response], max_output_tokens_cap=600
+        )
+        self.assertEqual(request.call_args.kwargs["payload"]["max_output_tokens"], 128)
+        self.assertEqual(result["selected"]["maxOutputTokens"], 128)
+
     def test_context_exceeded_uses_strictly_larger_window_and_rebuilds(self):
         primary = make_model("primary", context=64000)
         secondary = make_model("secondary", context=64000)

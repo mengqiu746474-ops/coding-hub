@@ -1557,8 +1557,19 @@ def build_execution_request(
 ) -> tuple[dict[str, Any], str | None, dict[str, Any]]:
     warnings: list[str] = []
     max_output_tokens = model.max_output_tokens
-    if max_output_tokens and max_output_tokens_cap:
-        max_output_tokens = min(max_output_tokens, max_output_tokens_cap)
+    if max_output_tokens_cap is not None:
+        if max_output_tokens_cap < 1:
+            raise RouterError("max_output_tokens_cap 必须大于 0")
+        max_output_tokens = (
+            min(max_output_tokens, max_output_tokens_cap)
+            if max_output_tokens
+            else max_output_tokens_cap
+        )
+        if not model.max_output_tokens:
+            warnings.append(
+                f"{model.name} 未声明 maxOutputTokens；本次采用调用方显式设置的"
+                f"输出上限 {max_output_tokens_cap}，供应商仍可拒绝不支持的限制"
+            )
     elif not max_output_tokens:
         warnings.append(
             f"{model.name} 未声明 maxOutputTokens；本次请求省略该字段，"
