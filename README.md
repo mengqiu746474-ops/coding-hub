@@ -1,0 +1,86 @@
+# 编程综合体
+
+按项目要求和模型实际侧重分配工作。主代理负责目标、分工、审查与交付；各模型和 Muse 保持独立调用方式。子体定义职责，模型在当前入口允许时于分配任务时选择，不设永久排名或必经模型。
+
+## 可选子体
+
+| 子体 | 主要任务 | 选择模型的依据 |
+| --- | --- | --- |
+| coding_implementer | 小功能、脚本、局部修复，也可接范围明确的完整实现 | 编辑、工具与检查可靠性；Luna、Reserve、Flash 或其他已验证编码模型 |
+| coding_investigator | 跨模块定位、复杂实现前的证据与方案 | 调用链追踪、上下文与推理实测；Sol、DeepSeek、Kimi、GLM 等可用模型 |
+| coding_reviewer | 独立检查回归、边界条件和测试缺口 | 按变更风险选择能核验的模型；复杂问题可考虑 Astra/Sol 或其他已验证模型 |
+| visual_planner | 界面方案、参考图分析、截图验收 | 截图验收需实际查看像素，交互检查需浏览器工具；Terra 或其他已验证视觉模型 等只作候选 |
+| muse_text_delegate | 将选定的非敏感文本交给 Muse 起草或审阅 | 实际调用 Muse MCP；不是把宿主模型设置为 Muse 或授予原生文件执行能力 |
+
+这些是起点建议，第三方模型的工具、模态和项目表现需实测，不能凭名字或目录里的 image 标记下结论。luna_coder 和 Start-LunaCoding.ps1 保留为明确选择 Luna 时的兼容入口，不是默认路由。
+
+## 工作流程
+
+明确目标和验收 → 检查当前模型、工具及资料边界 → 选择直接完成或合适子体 → 实施 → 审查与必要测试 → 交付。一个任务可以只用一个模型，也可以分阶段调整；不为凑齐子体而拆任务。失败后依据原因调整模型、输入或执行方式，避免反复调用。
+
+完整路由位于 [技能源文件](skills/task-model-routing/SKILL.md)、[路由参考](skills/task-model-routing/references/routing.md) 和 [AgentTeams 恢复参考](skills/task-model-routing/references/agentteams.md)。本次核对 Codex 数据目录为 D:\用户数据\Codex\.codex。全局 AGENTS.md 引导各项目读取技能，角色在其 agents/，源文件在本项目 config/agents/。目标项目规则和用户当前选择优先。已打开会话可能需重新开启以发现新增角色。
+
+## 动态模型路由与跨会话恢复
+
+模型名称和账户可用性会变化，因此角色分配不写死模型。路由器实时读取 `/v1/models`，与本地 catalog 合并，并以上下文、文本、工具、视觉模态和健康状态为硬条件；首选模型消失后自动换下一个满足条件的候选。单模型 400/403/404/408/429/5xx 或空响应进入冷却并换候选；网络超时只对当前模型重试一次；HTTP 401 则停止换模型并先修 provider 认证。
+
+```powershell
+# 只查看当前路由，不发探针
+python skills\task-model-routing\scripts\model-router.py --dry-run
+
+# 验证少量候选的最小文本响应
+python skills\task-model-routing\scripts\model-router.py `
+  --role manager,coding_implementer,coding_reviewer `
+  --probe --probe-limit 6 `
+  --health-state .task\model-health.json `
+  --output .task\route.json
+
+# 完全不联网，只查看本地候选
+python skills\task-model-routing\scripts\model-router.py --offline
+```
+
+2026-11-28 的只读实时目录读取到 36 个模型，其中 2 个图像生成模型不进入文本候选；当次没有发送文本探针，候选健康状态均为 `unverified`。实际角色映射以那次 `--dry-run` 的 `selected`、`fallbackUsed`、`degradation` 和 `candidates` 为准，不把某一天的命中写成永久配置。模型“列出”、最小文本探针成功和工具/代码/长上下文/视觉质量通过是四种不同证据。
+
+模型窗口不同，无法让所有模型真正共享无限长的原生聊天上下文。可靠做法是在阶段完成、接近窗口、模型故障或切换 Harness 前保存同一 Task ID 的检查点，再由新模型核验文件哈希和外部操作后继续：
+
+```powershell
+python skills\task-model-routing\scripts\task-checkpoint.py save `
+  --checkpoint .task\T-001.json `
+  --spec .task\T-001.spec.json
+
+python skills\task-model-routing\scripts\task-checkpoint.py resume `
+  --checkpoint .task\T-001.json `
+  --format markdown
+```
+
+任务连续性来自检查点和文件证据，不是把旧 session 强行迁移给新模型，也不等于跨模型真正无限长的共享聊天上下文。遇到上下文超限时，路由器只切到窗口严格更大的候选；没有这种候选就保存检查点并返回 `rebuildSession`。AgentTeams 必须同步目标模型真实的 `contextWindow` 和输出配置；其 `spec.modelProvider` 填 Higress/APIG 网关 provider 名，不能直接填 Codex 的 `codex_local_access`。详见 [AgentTeams 与跨模型恢复](skills/task-model-routing/references/agentteams.md)。
+
+## Muse 委派与在线排障
+
+Muse 是独立外部文本入口。只有同时满足“本次选定的资料范围、内容非敏感、明确允许发送”三个条件时才可委派；用户只说“可以用 Muse”不构成发送其他项目资料的许可。Muse 的 HTTP 文本 MCP 与已打开浏览器的 MCP 是不同链路，不能用一条链路成功推断另一条可用。
+
+浏览器入口只附着用户已经打开且带有效 CDP 的 `muse.ai` 标签，不创建新浏览器、不创建第二个标签、不导航、不重启。当前桥接工具按 `muse_new_chat_text` → `muse_chat` → HTTP `muse_delegate_text` 的优先级尝试；浏览器参数只允许本次 `prompt` 和 `timeout_sec`。管理台 `/healthz` 200、页面显示“已连接”、MCP 握手成功或工具列出成功，都不等于 Muse 真正回复；必须以收到一条真实回复作为聊天验收证据。
+
+截至 2026-11-28，40 项单元测试和 1 项 CLI 子进程故障转移测试（本地 mock 验证 429、503、空回复后实际切换）共 41 项通过。测试覆盖 JSON-RPC 握手顺序、浏览器工具优先级、HTTP 文本 MCP 成功路径、严格参数、错误/空回复/超时/审批、凭据脱敏和异常关闭。真实上游额度、真实供应商限流切换、AgentTeams 部署和已有浏览器的 Muse 聊天仍未完成端到端验收。
+
+MuseBridge 1.7.1 的 `/healthz` 和 `/dashboard` 可访问，但 `/readyz` 为 `ready:false`；当前 3 个账号中 0 个可用，2 个账号的 Muse 会话已失效，1 个账号已禁用。现有在线错误首先指向登录会话认证失效，尚不能归因于额度耗尽。安全浏览器 MCP 已注册为 `muse-browser-safe`，但需新会话才能载入；普通 Chrome 当前没有可附着的 CDP 端口，因此仍没有已打开的 `muse.ai` CDP 标签可用。此时应报告“前置条件未满足”，不能新开浏览器或第二个标签。超时要按层区分：CLI 1800 秒、浏览器 MCP 600 秒、旧 HTTP MCP 120 秒。
+
+## 启动本地项目
+
+```powershell
+.\Start-ProjectTask.ps1 -ProjectPath 'D:\工作区\某项目'
+.\Start-ProjectTask.ps1 -ProjectPath 'D:\工作区\某项目' -Model 'gpt-6-luna' -Prompt '修复指定脚本并验证'
+.\Start-ProjectTask.ps1 -ProjectPath 'D:\工作区\某项目' -Preview
+```
+
+省略 Model 和 ReasoningEffort 时沿用目标项目和用户配置。脚本负责打开会话，子体与模型由具体任务的路由决定；技能文本不会自动切换当前聊天的模型。
+
+## 能力记录（2026-11-21）
+
+本机目录列出 OpenAI、DeepSeek、Kimi、GLM、MiniMax 等模型；列出不代表当前会话或上游全部可用。本次 Luna 已编写并验证通用启动脚本，GPT-6.2 Sol 已完成路由规则的独立只读审查；其他模型未逐一跑项目测试。Muse 文本接口存在，本次非敏感流程审阅 45 秒超时，已接管。Muse 图片生成、图片输入、复杂工具调用和账号级记忆隔离继续视为未验证。同步已有媒体不证明能生成媒体。
+
+格式参照 [Codex 子代理文档](https://learn.chatgpt.com/docs/agent-configuration/subagents)。修改前的文件保存在 backups/；用户级主模型、凭据与提供方配置保持原有设置。
+
+
+
+[2026-11-21 模型库核查与验证记录](audit/model-library-audit.md)：当前有效目录35项（33显示）；Gemini已不在当前目录。DeepSeek Flash、GLM 5.3、Kimi k3-1、MiniMax m3 均已通过本回合子代理shell读取测试；不代表代码、长上下文或视觉质量已验证。

@@ -1,0 +1,33 @@
+# Runtime and local-only state
+.task/
+backups/
+audit/*
+!audit/model-library-audit.md
+!audit/routing-before-library-audit.md
+
+# Caches and generated files
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+
+# Local diagnostics and scratch files
+$null
+*.log
+*.tmp
+*.bak
+
+# Secrets and machine-local overrides
+.env
+.env.*
+!.env.example
+*.pfx
+*.pem
+*.key
+config.local.*
+
+# OS metadata
+.DS_Store
+Thumbs.db

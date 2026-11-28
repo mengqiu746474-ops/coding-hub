@@ -1,0 +1,174 @@
+{
+  "schemaVersion": 1,
+  "description": "AgentTeams 角色路由策略。硬性上下文、文本、工具、模态、健康与实时目录条件优先；满足硬条件后，按 preferredModels 的显式顺序选择，其他候选再按评分排序。",
+  "defaults": {
+    "runtime": "codex",
+    "probeMode": "text",
+    "probeMaxOutputTokens": 64,
+    "probeTimeoutSeconds": 20,
+    "cacheTtlSeconds": 900,
+    "temporaryCacheTtlSeconds": 120,
+    "maxNetworkProbes": 20,
+    "maxCandidatesPerRole": 4,
+    "agentteamsProvider": ""
+  },
+  "roles": [
+    {
+      "id": "manager",
+      "label": "Manager / 总规划与验收",
+      "responsibility": "拆分目标、控制范围、整合结果并对最终交付负责。",
+      "minimumContext": 200000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": false,
+      "preferredModels": [
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "deepseek-v4-pro",
+        "gpt-6.2-astra",
+        "kimi-k3.1-pro"
+      ],
+      "preferencePatterns": [
+        { "pattern": "(^|[-_.])sol($|[-_.])", "bonus": 55, "reason": "Sol 家族曾用于规划" },
+        { "pattern": "deepseek.*pro", "bonus": 45, "reason": "DeepSeek Pro 候选" },
+        { "pattern": "astra", "bonus": 30, "reason": "Astra 候选" },
+        { "pattern": "kimi.*pro", "bonus": 25, "reason": "Kimi Pro 候选" }
+      ]
+    },
+    {
+      "id": "team_leader",
+      "label": "Team Leader / 架构协调",
+      "responsibility": "维护任务板、协调成员、检查接口边界和阻塞，不替代独立审查。",
+      "minimumContext": 200000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": false,
+      "preferredModels": [
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "deepseek-v4-pro",
+        "kimi-k3.1-pro"
+      ],
+      "preferencePatterns": [
+        { "pattern": "(^|[-_.])sol($|[-_.])", "bonus": 55, "reason": "Sol 家族曾用于协调" },
+        { "pattern": "deepseek.*pro", "bonus": 40, "reason": "DeepSeek Pro 候选" },
+        { "pattern": "astra", "bonus": 25, "reason": "Astra 候选" }
+      ]
+    },
+    {
+      "id": "coding_implementer",
+      "label": "主力编码 Worker",
+      "responsibility": "在明确文件范围内实现、运行相称检查并报告实际结果。",
+      "minimumContext": 100000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": false,
+      "preferredModels": [
+        "gpt-6.2-sol",
+        "deepseek-v4-pro",
+        "kimi-k3.1-pro",
+        "glm-5.3",
+        "gpt-6.1-sol"
+      ],
+      "preferencePatterns": [
+        { "pattern": "(^|[-_.])sol($|[-_.])", "bonus": 50, "reason": "Sol 编码候选" },
+        { "pattern": "deepseek.*pro", "bonus": 45, "reason": "DeepSeek Pro 编码候选" },
+        { "pattern": "kimi.*3", "bonus": 35, "reason": "Kimi 3 编码候选" },
+        { "pattern": "glm-5\\.3", "bonus": 30, "reason": "GLM 5.3 编码候选" },
+        { "pattern": "luna", "bonus": 20, "reason": "Luna 兼容编码入口" }
+      ]
+    },
+    {
+      "id": "coding_investigator",
+      "label": "长上下文调查 Worker",
+      "responsibility": "跨模块追踪入口、调用链和复现证据，默认只读，必要时再开始实现。",
+      "minimumContext": 200000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": false,
+      "preferredModels": [
+        "deepseek-v4-pro",
+        "gpt-6.1-sol",
+        "gpt-6.2-sol",
+        "kimi-k3.1-pro",
+        "glm-5.3"
+      ],
+      "preferencePatterns": [
+        { "pattern": "deepseek.*pro", "bonus": 70, "reason": "长上下文候选" },
+        { "pattern": "(^|[-_.])sol($|[-_.])", "bonus": 40, "reason": "Sol 调查候选" },
+        { "pattern": "kimi.*3", "bonus": 30, "reason": "Kimi 3 候选" }
+      ]
+    },
+    {
+      "id": "coding_reviewer",
+      "label": "独立审查 Worker",
+      "responsibility": "独立寻找回归、边界缺陷和测试缺口；优先与实现模型分离。",
+      "minimumContext": 200000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": false,
+      "preferredModels": [
+        "gpt-6.2-astra",
+        "gpt-6.1-sol",
+        "deepseek-v4-pro",
+        "kimi-k3.1-pro",
+        "gpt-6.2-sol"
+      ],
+      "preferencePatterns": [
+        { "pattern": "astra", "bonus": 70, "reason": "独立审查候选" },
+        { "pattern": "(^|[-_.])sol($|[-_.])", "bonus": 35, "reason": "Sol 审查候选" },
+        { "pattern": "deepseek.*pro", "bonus": 30, "reason": "DeepSeek Pro 审查候选" }
+      ],
+      "antiAffinityRoles": [
+        { "role": "coding_implementer", "penalty": 35 }
+      ]
+    },
+    {
+      "id": "fast_worker",
+      "label": "快速执行 Worker",
+      "responsibility": "小脚本、批量文本变换、重复检查和低风险杂项。",
+      "minimumContext": 64000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": false,
+      "preferredModels": [
+        "deepseek-v4.1-flash",
+        "glm-5.3-flash",
+        "minimax-m3.1-flash",
+        "hy4flash",
+        "gpt-6.1-terra"
+      ],
+      "preferencePatterns": [
+        { "pattern": "flash", "bonus": 65, "reason": "轻量快速候选" },
+        { "pattern": "(^|[-_.])(mini|lite|small|fast)($|[-_.])", "bonus": 35, "reason": "轻量命名候选" },
+        { "pattern": "terra", "bonus": 10, "reason": "Terra 通用候选" }
+      ]
+    },
+    {
+      "id": "visual_planner",
+      "label": "视觉规划 Worker",
+      "responsibility": "界面方案、截图像素检查与视觉验收；实际能力必须查看真实产物后确认。",
+      "minimumContext": 64000,
+      "requireText": true,
+      "requireTools": true,
+      "requireImageInput": true,
+      "preferredModels": [
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "glm-5v-turbo"
+      ],
+      "preferencePatterns": [
+        { "pattern": "terra", "bonus": 70, "reason": "Terra 视觉候选" },
+        { "pattern": "5v|vision|vl", "bonus": 45, "reason": "视觉命名候选" },
+        { "pattern": "(^|[-_.])sol($|[-_.])", "bonus": 20, "reason": "Sol 多模态候选" },
+        { "pattern": "astra", "bonus": 15, "reason": "Astra 多模态候选" }
+      ]
+    }
+  ],
+  "negativePatterns": [
+    { "pattern": "preview", "penalty": 15, "reason": "预览模型保守降权" },
+    { "pattern": "free", "penalty": 10, "reason": "免费标记不作为高质量证据" }
+  ]
+}
