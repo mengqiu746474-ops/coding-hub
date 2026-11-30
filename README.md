@@ -61,6 +61,8 @@ python skills\task-model-routing\scripts\task-checkpoint.py resume `
 
 任务连续性来自检查点和文件证据，不是把旧 session 强行迁移给新模型，也不等于跨模型真正无限长的共享聊天上下文。遇到上下文超限时，路由器只切到窗口严格更大的候选；没有这种候选就保存检查点并返回 `rebuildSession`。AgentTeams 必须同步目标模型真实的 `contextWindow` 和输出配置；其 `spec.modelProvider` 填 Higress/APIG 网关 provider 名，不能直接填 Codex 的 `codex_local_access`。详见 [AgentTeams 与跨模型恢复](skills/task-model-routing/references/agentteams.md)。
 
+Codex 主聊天可使用[提前压缩工具](docs/codex-context-guard.md)设置保守阈值并保存回退备份。它与团队检查点分工不同，不接管宿主会话，也不提供无限聊天上下文。
+
 ## Muse 委派与在线排障
 
 Muse 是独立外部文本入口。只有同时满足“本次选定的资料范围、内容非敏感、明确允许发送”三个条件时才可委派；用户只说“可以用 Muse”不构成发送其他项目资料的许可。Muse 的 HTTP 文本 MCP 与已打开浏览器的 MCP 是不同链路，不能用一条链路成功推断另一条可用。
