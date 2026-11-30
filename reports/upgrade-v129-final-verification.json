@@ -1,0 +1,25 @@
+{
+  "date": "2026-11-30",
+  "offlineTests": {
+    "command": "python -m unittest discover -s tests -p 'test_*.py'",
+    "passed": 91
+  },
+  "Hashes": {
+    "skills/task-model-routing/scripts/team_health.py": "739389a11d3ba3dd018388bbbd9580a7126db6f73ccc56f37442f6f820cc388c",
+    "skills/task-model-routing/scripts/team_usage.py": "d4b8e3fb1ae6215a3a286f8a3d724f0803bc21ee49e5e5f054f8cade2619a763",
+    "skills/task-model-routing/scripts/team_lifecycle.py": "e2888f84f388a2c7c056ea67c2c170f4f05719c1d44961dcba1ff2158b8bf88a",
+    "skills/task-model-routing/scripts/model-router.py": "4d3985eb935c595a36193d9a71350030f04f68b32fe87e3761313e0a6f1c534f",
+    "skills/task-model-routing/scripts/team-runner.py": "1899d7ba39d779b2aa7cfae9f514992d42ba1ece23f1912c78d9dd35890c28c6"
+  },
+  "AuditedModulesUnchanged": true,
+  "FinalAuditApproved": true,
+  "LiveHealthPassed": true,
+  "driftGuard": {
+    "testFileChangedAfterModelAudit": true,
+    "exitCode": 2,
+    "requestsBefore": 2,
+    "requestsAfter": 2,
+    "oldStateNotRewritten": true
+  },
+  "tokenLedger": "upgrade-v129-20261130-usage.json"
+}

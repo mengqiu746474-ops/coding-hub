@@ -743,6 +743,25 @@ class ExecutionTests(unittest.TestCase):
         )
         self.assertEqual(result["selected"]["maxOutputTokens"], 600)
 
+    def test_success_records_provider_usage_and_response_model(self):
+        response = {**self.response, "model": "reported-backend-label",
+                    "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10}}
+        result, _ = self.execute(model_map(make_model("primary")), [response])
+        attempt = result["attempts"][0]
+        self.assertEqual(attempt["usage"]["totalTokens"], 10)
+        self.assertEqual(attempt["responseModel"], "reported-backend-label")
+        self.assertEqual(attempt["model"], "primary")
+        self.assertGreaterEqual(attempt["durationMs"], 0)
+
+    def test_empty_but_billed_response_keeps_usage_when_switching(self):
+        result, _ = self.execute(
+            model_map(make_model("primary"), make_model("secondary")),
+            [{"usage": {"input_tokens": 4, "output_tokens": 9, "total_tokens": 13}}, self.response],
+        )
+        self.assertEqual(result["attempts"][0]["outcome"], "invalid_response")
+        self.assertEqual(result["attempts"][0]["usage"]["totalTokens"], 13)
+        self.assertIsNone(result["attempts"][1]["usage"]["totalTokens"])
+
     def test_explicit_output_cap_respects_known_limit(self):
         primary = router.replace(make_model("primary"), max_output_tokens=128)
         result, request = self.execute(

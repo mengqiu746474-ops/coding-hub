@@ -1,0 +1,278 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-11-30",
+  "project": "coding-hub",
+  "reference": {
+    "tag": "AgentTeams v1.2.9",
+    "commit": "cc02c2a1d5da436ef2c4266b51b7a8fc19fa046d",
+    "url": "https://github.com/agentscope-ai/AgentTeams/releases/tag/v1.2.9"
+  },
+  "coverage": {
+    "basis": "Gateway Responses API usage counters, including empty output, rework and probes",
+    "hostConversationUsage": null,
+    "hostConversationNote": "当前聊天主代理与其他工具调用的精确模型路由及token不可由本工具查询；未计入，而不是0。",
+    "upstreamModelIdentityVerified": false,
+    "apiOutcomeIsNotBusinessAcceptance": true
+  },
+  "teamOutcomes": [
+    {
+      "id": "upgrade-v129-20261130",
+      "status": "failed",
+      "note": "独立审查拒收，原始证据保留；主代理接管修正后另开验收。"
+    },
+    {
+      "id": "upgrade-v129-final-audit-20261130",
+      "status": "failed",
+      "note": "集成风险审查拒收，原始证据保留；主代理修复并补测试。"
+    },
+    {
+      "id": "upgrade-v129-followup-20261130",
+      "status": "completed",
+      "note": "后续回归审查批准，真实随机标记健康探针通过。"
+    }
+  ],
+  "totals": {
+    "requests": 10,
+    "inputTokens": 41346,
+    "outputTokens": 10938,
+    "totalTokens": 52284,
+    "missingUsageRequests": 0
+  },
+  "byMember": {
+    "usage": {
+      "requests": 2,
+      "inputTokens": 3995,
+      "outputTokens": 4259,
+      "totalTokens": 8254,
+      "models": [
+        "deepseek-v4.1-flash",
+        "glm-5.3-flash"
+      ]
+    },
+    "lifecycle": {
+      "requests": 2,
+      "inputTokens": 5913,
+      "outputTokens": 3173,
+      "totalTokens": 9086,
+      "models": [
+        "glm-5.3-flash"
+      ]
+    },
+    "health": {
+      "requests": 2,
+      "inputTokens": 4694,
+      "outputTokens": 1704,
+      "totalTokens": 6398,
+      "models": [
+        "glm-5.3-flash"
+      ]
+    },
+    "review": {
+      "requests": 1,
+      "inputTokens": 5126,
+      "outputTokens": 437,
+      "totalTokens": 5563,
+      "models": [
+        "gpt-6.2-astra"
+      ]
+    },
+    "integration-review": {
+      "requests": 1,
+      "inputTokens": 11664,
+      "outputTokens": 952,
+      "totalTokens": 12616,
+      "models": [
+        "gpt-6.2-astra"
+      ]
+    },
+    "regression-review": {
+      "requests": 1,
+      "inputTokens": 9874,
+      "outputTokens": 383,
+      "totalTokens": 10257,
+      "models": [
+        "gpt-6.2-astra"
+      ]
+    },
+    "health-1": {
+      "requests": 1,
+      "inputTokens": 80,
+      "outputTokens": 30,
+      "totalTokens": 110,
+      "models": [
+        "deepseek-v4.1-flash"
+      ]
+    }
+  },
+  "byModel": {
+    "deepseek-v4.1-flash": {
+      "requests": 2,
+      "inputTokens": 2148,
+      "outputTokens": 3030,
+      "totalTokens": 5178,
+      "models": [
+        "deepseek-v4.1-flash"
+      ]
+    },
+    "glm-5.3-flash": {
+      "requests": 5,
+      "inputTokens": 12534,
+      "outputTokens": 6136,
+      "totalTokens": 18670,
+      "models": [
+        "glm-5.3-flash"
+      ]
+    },
+    "gpt-6.2-astra": {
+      "requests": 3,
+      "inputTokens": 26664,
+      "outputTokens": 1772,
+      "totalTokens": 28436,
+      "models": [
+        "gpt-6.2-astra"
+      ]
+    }
+  },
+  "attempts": [
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "usage",
+      "role": "fast_worker",
+      "phase": "task",
+      "round": 0,
+      "model": "deepseek-v4.1-flash",
+      "responseModel": "deepseek-v4.1-flash",
+      "outcome": "invalid_response",
+      "durationMs": 23203,
+      "inputTokens": 2068,
+      "outputTokens": 3000,
+      "totalTokens": 5068
+    },
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "usage",
+      "role": "fast_worker",
+      "phase": "task",
+      "round": 0,
+      "model": "glm-5.3-flash",
+      "responseModel": "glm-5.3-flash",
+      "outcome": "succeeded",
+      "durationMs": 25563,
+      "inputTokens": 1927,
+      "outputTokens": 1259,
+      "totalTokens": 3186
+    },
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "lifecycle",
+      "role": "fast_worker",
+      "phase": "task",
+      "round": 1,
+      "model": "glm-5.3-flash",
+      "responseModel": "glm-5.3-flash",
+      "outcome": "succeeded",
+      "durationMs": 23235,
+      "inputTokens": 3733,
+      "outputTokens": 1494,
+      "totalTokens": 5227
+    },
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "lifecycle",
+      "role": "fast_worker",
+      "phase": "task",
+      "round": 0,
+      "model": "glm-5.3-flash",
+      "responseModel": "glm-5.3-flash",
+      "outcome": "succeeded",
+      "durationMs": 30328,
+      "inputTokens": 2180,
+      "outputTokens": 1679,
+      "totalTokens": 3859
+    },
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "health",
+      "role": "fast_worker",
+      "phase": "task",
+      "round": 1,
+      "model": "glm-5.3-flash",
+      "responseModel": "glm-5.3-flash",
+      "outcome": "succeeded",
+      "durationMs": 16422,
+      "inputTokens": 2767,
+      "outputTokens": 875,
+      "totalTokens": 3642
+    },
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "health",
+      "role": "fast_worker",
+      "phase": "task",
+      "round": 0,
+      "model": "glm-5.3-flash",
+      "responseModel": "glm-5.3-flash",
+      "outcome": "succeeded",
+      "durationMs": 16282,
+      "inputTokens": 1927,
+      "outputTokens": 829,
+      "totalTokens": 2756
+    },
+    {
+      "team": "upgrade-v129-20261130",
+      "member": "review",
+      "role": "coding_reviewer",
+      "phase": "task",
+      "round": 2,
+      "model": "gpt-6.2-astra",
+      "responseModel": "gpt-6.2-astra",
+      "outcome": "succeeded",
+      "durationMs": 21594,
+      "inputTokens": 5126,
+      "outputTokens": 437,
+      "totalTokens": 5563
+    },
+    {
+      "team": "upgrade-v129-final-audit-20261130",
+      "member": "integration-review",
+      "role": "coding_reviewer",
+      "phase": "task",
+      "round": 0,
+      "model": "gpt-6.2-astra",
+      "responseModel": "gpt-6.2-astra",
+      "outcome": "succeeded",
+      "durationMs": 47016,
+      "inputTokens": 11664,
+      "outputTokens": 952,
+      "totalTokens": 12616
+    },
+    {
+      "team": "upgrade-v129-followup-20261130",
+      "member": "regression-review",
+      "role": "coding_reviewer",
+      "phase": "task",
+      "round": 0,
+      "model": "gpt-6.2-astra",
+      "responseModel": "gpt-6.2-astra",
+      "outcome": "succeeded",
+      "durationMs": 25140,
+      "inputTokens": 9874,
+      "outputTokens": 383,
+      "totalTokens": 10257
+    },
+    {
+      "team": "upgrade-v129-followup-20261130",
+      "member": "health-1",
+      "role": "fast_worker",
+      "phase": "health",
+      "round": 0,
+      "model": "deepseek-v4.1-flash",
+      "responseModel": "deepseek-v4.1-flash",
+      "outcome": "succeeded",
+      "durationMs": 4063,
+      "inputTokens": 80,
+      "outputTokens": 30,
+      "totalTokens": 110
+    }
+  ]
+}

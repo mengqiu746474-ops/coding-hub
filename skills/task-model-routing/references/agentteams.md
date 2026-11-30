@@ -1,5 +1,7 @@
 # AgentTeams 与跨模型恢复
 
+2026-11-30 后续：已核对 [v1.2.9](https://github.com/agentscope-ai/AgentTeams/releases/tag/v1.2.9)，发布提交 `cc02c2a1d5da436ef2c4266b51b7a8fc19fa046d`。将其状态推进、返工回执、真实健康与 Trace 用量的相关做法用于本地 coding-hub；不是部署整个 AgentTeams 或直接合并上游代码。实际范围与验收见 [升级记录](../../../docs/agentteams-v129-upgrade.md)。下文保留原始核查版本，供历史复核。
+
 ## 核查范围
 
 本文依据只读查看的 [`agentscope-ai/AgentTeams`](https://github.com/agentscope-ai/AgentTeams) 上游文档，核查时 `main` 为提交 [`92d2adcf79756e734d44724f142107613f1246be`](https://github.com/agentscope-ai/AgentTeams/tree/92d2adcf79756e734d44724f142107613f1246be)，并由 `git ls-remote` 复核远端提交一致。没有部署 AgentTeams，也没有修改其源码。

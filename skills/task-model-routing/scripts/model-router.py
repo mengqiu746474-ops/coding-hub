@@ -1596,6 +1596,44 @@ def build_execution_request(
     return payload, "\n".join(warnings) if warnings else None, details
 
 
+def extract_response_usage(payload: Any) -> dict[str, Any]:
+    """Retain provider counters only; unknown usage is never recorded as zero."""
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+
+    def counter(*names: str) -> int | None:
+        for name in names:
+            value = usage.get(name)
+            if type(value) is int and value >= 0:
+                return value
+        return None
+
+    input_tokens = counter("input_tokens", "prompt_tokens")
+    output_tokens = counter("output_tokens", "completion_tokens")
+    total = counter("total_tokens")
+    total_source = "provider" if total is not None else "missing"
+    normalized = {
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": total,
+        "totalSource": total_source,
+        "source": "provider" if usage else "unavailable",
+    }
+    if total is None and input_tokens is not None and output_tokens is not None:
+        normalized["derivedTotalTokens"] = input_tokens + output_tokens
+    for names, field, key in (
+        (("input_tokens_details", "prompt_tokens_details"), "cached_tokens", "cachedInputTokens"),
+        (("output_tokens_details", "completion_tokens_details"), "reasoning_tokens", "reasoningTokens"),
+    ):
+        for name in names:
+            details = usage.get(name)
+            value = details.get(field) if isinstance(details, dict) else None
+            if type(value) is int and value >= 0:
+                normalized[key] = value
+                break
+    return normalized
+
+
 def extract_response_text(payload: Any) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -2331,6 +2369,7 @@ def execute_models(
         last_model = model
         validate_execution_payload(payload)
 
+        attempt_started = time.monotonic()
         try:
             response = request_json(
                 settings,
@@ -2341,7 +2380,11 @@ def execute_models(
         except ApiRequestError as exc:
             request_count += 1
             last_error = str(exc)
-            attempt = {**details, "outcome": "failed"}
+            attempt = {
+                **details, "role": role_id, "outcome": "failed",
+                "durationMs": round((time.monotonic() - attempt_started) * 1000),
+                "usage": extract_response_usage(None),
+            }
             if exc.status is not None:
                 attempt["httpStatus"] = exc.status
             if exc.error_code:
@@ -2473,6 +2516,14 @@ def execute_models(
                 warnings.append("当前失败模型之后没有可切换的合格候选")
             continue
 
+        details = {
+            **details, "role": role_id,
+            "durationMs": round((time.monotonic() - attempt_started) * 1000),
+            "usage": extract_response_usage(response),
+        }
+        response_model = response.get("model") if isinstance(response, dict) else None
+        if isinstance(response_model, str) and len(response_model) <= 200:
+            details["responseModel"] = redact_text(response_model)
         request_count += 1
         text = extract_response_text(response)
         if not text:
