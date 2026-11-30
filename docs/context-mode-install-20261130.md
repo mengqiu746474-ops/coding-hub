@@ -69,9 +69,24 @@
 
 ## 生效边界与使用
 
-当前这条正在运行的桌面聊天还没有加载新 MCP 工具；没有中断或重启它。**正常退出并重新打开 Codex 后，在新聊天中检查 context-mode 工具和 Hook 是否加载。** 新启动的原生 CLI 已验收，不代表当前桌面进程也已完成验收。
+后续已在当前桌面聊天实际调用 `ctx_resume`、`ctx_index`、`ctx_search` 和 `ctx_execute`：索引后查回合成标记 `CM-DESKTOP-6C81A2-20261130` 与金额 `739.26`，PowerShell 返回 `DESKTOP-PS-73926`。这确认了当前聊天的 MCP 加载、检索和 PowerShell 执行；桌面主聊天自动压缩和切换到更小窗口的完整流程仍未做端到端验收。
 
-之后较大的日志、文件或网页结果应通过 `ctx_index` / `ctx_search` 或 `ctx_execute` 返回需要的部分；重要决定、待办、文件哈希和未知外部操作仍保存在原 Task ID 检查点。Windows 下已实测 `ctx_execute` 的 PowerShell 链路；本次没有另外安装 Git Bash，不把该链路当作已验收。
+之后较大的日志、文件或网页结果应通过 `ctx_index` / `ctx_search` 或 `ctx_execute` 返回需要的部分；重要决定、待办、文件哈希和未知外部操作仍保存在原 Task ID 检查点。Windows 下已实测 `ctx_execute` 的 PowerShell 和 Git Bash 链路。
+
+### Git Bash 补齐与桌面最终自检
+
+`ctx_doctor` 最初只有 D11 失败：现有 MinGit 没有 Bash 入口。为保留当前 Git 版本及其配置，使用 [官方同版本 PortableGit 发布](https://github.com/git-for-windows/git/releases/tag/v2.55.0.windows.5) 补齐缺失文件：
+
+- 官方包：`PortableGit-2.55.0.5-64-bit.7z.exe`，58960208 字节；下载到 `D:\工具\Git-Bash\2.55.0.5`，校验后才运行解压。
+- 包 SHA-256：`5aa8a20f6e9abb2c755f0e73c91c687701a46b309ad84a0ca6509380fa4ae290`，与官方 release digest 一致。
+- 解压到独立的 `portable` 子目录；现有 MinGit 与包内 25 个共有 DLL 的哈希全部一致，`cmd/git.exe` 一致，包内 Bash 与现有 `usr/bin/sh.exe` 也完全一致。
+- 仅新增 `D:\Tools\MinGit\bin\bash.exe` 和 `D:\Tools\MinGit\usr\bin\bash.exe`；原有 365 个文件的哈希均未改变，没有修改 PATH、插件 manifest 或 Git 配置。
+- 当前桌面聊天通过 `ctx_execute(language="shell")` 返回 `DESKTOP-BASH-73926`、Bash `5.3.15(2)-release`、Git `2.55.0.windows.5`，并通过 `grep` 精确查回 `739.26`。无需重启活跃 Codex。
+- 最终 `ctx_doctor` 的 D1–D11（含 D5b）共 12 项全部 PASS，D11 识别 `D:\Tools\MinGit\bin\bash.exe`。自检通过不代替主聊天自动压缩与模型切换的端到端验证。
+
+本次补齐、哈希比对及桌面验收由主代理直接执行，没有新增子代理或独立付费模型请求；宿主聊天 token 未纳入前面的供应商统计。
+
+本机安装清单：`D:\工具\Git-Bash\2.55.0.5\bash-install-manifest.json`；原文件基线：同目录 `mingit-before.json`。清单和工具二进制只留本机。需要回退 Bash 时，先核对新增文件仍匹配清单，再仅删除这两个文件；如果期间已升级 Git 或文件发生变化，不按旧清单直接删除。独立解压目录可保留作恢复来源。
 
 本地工具路径保护不等于操作系统安全沙箱；也没有扩大模型真实窗口、保证任意模型切换都不会超限，或替代 Codex 全部主会话管理。
 

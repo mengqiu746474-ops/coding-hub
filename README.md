@@ -65,7 +65,7 @@ Codex 主聊天可使用[提前压缩工具](docs/codex-context-guard.md)设置�
 
 现成替代方案见 [2026-11-30 上下文项目核查](docs/context-solutions-research-20261130.md)：比较 context-mode、OpenViking、Letta Code、Mem0 和 LangGraph 的接入能力、当前问题与验收边界。
 
-本机已安装 context-mode 2.2.4，并通过本地检索、原生 Codex Hook 与 DeepSeek 实际工具调用验收；当前桌面聊天仍需重新加载插件。详见 [安装、用量与回退记录](docs/context-mode-install-20261130.md)。
+本机已安装 context-mode 2.2.4，并通过本地检索、原生 Codex Hook 与 DeepSeek 实际工具调用验收；当前桌面聊天也已实测加载、检索、PowerShell 和 Git Bash 执行，最终自检 12 项全通过。详见 [安装、用量与回退记录](docs/context-mode-install-20261130.md)。
 
 ## Muse 委派与在线排障
 
