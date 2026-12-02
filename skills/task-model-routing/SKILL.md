@@ -11,6 +11,26 @@ description: 在本地项目需要选择模型、分配子代理或使用 Muse �
 
 - 明确项目、完成标准、修改范围、已有改动与用户指定模型。任务很小且委派成本更高时直接完成。
 - 对照当前会话可调用的代理、模型和工具。目录只说明已配置；账号可用、文件工具、图像/音频输入及质量需分别确认。没有证据标为未验证，不编造价格、速度或能力排名。
+
+## 统一能力入口
+
+需要判断“交给 Teams 还是 Muse 做媒体”时，先运行：
+
+```powershell
+python skills/task-model-routing/scripts/capability-router.py `
+  --prompt '<本次任务>' --project '<项目绝对路径>' --task-id '<独立任务ID>'
+```
+
+它只对明确的新视频、图片或音频生成选择 `muse_media → mxbridge`；视频脚本、代码、
+教程、提示词、已有媒体分析等仍走 Teams。混合任务先拆成独立子任务，不把代码和媒体
+目标混在一次 Muse 请求里。`muse_media` 是外部能力角色，不属于 `/v1/models`，也不要
+填进 `coding-team-auto` 的模型提案计划。
+
+只有本次任务文本已选定、非敏感且用户明确允许发送时，才增加 `--dispatch-muse
+--non-sensitive --approved-for-muse`。该入口不自动附加或扫描项目文件。真实完成必须
+有终态任务和实际媒体附件，并检查产物；文字标记不算媒体成功。等待结果不明时用输出
+中的 `--resume-task task_xxx` 续查，不重新创建。详见 [Muse 能力路由](../../../docs/muse-capability-routing.md)。
+
 - 涉及多模型、长任务或 API 模型会变化时，先运行实时路由器；不要直接照抄文档中的模型名：
 
   ```powershell

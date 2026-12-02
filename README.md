@@ -67,6 +67,27 @@ Codex 主聊天可使用[提前压缩工具](docs/codex-context-guard.md)设置�
 
 本机已安装 context-mode 2.2.4，并通过本地检索、原生 Codex Hook 与 DeepSeek 实际工具调用验收；当前桌面聊天也已实测加载、检索、PowerShell 和 Git Bash 执行，最终自检 12 项全通过。详见 [安装、用量与回退记录](docs/context-mode-install-20261130.md)。
 
+## 统一能力与 Muse 媒体路由
+
+2026-12-01 新增 `capability-router.py`：明确要求生成新视频、图片或音频时，选择独立
+`muse_media` 角色并通过 `mxbridge` 派发；代码、排障、文本及已有媒体分析继续走现有
+Teams 动态模型路由。Muse 不是 `/v1/models` 中的模型，也不加入代码团队的模型提案流程。
+
+```powershell
+# 只判断能力路由，不创建 Muse 任务
+python skills\task-model-routing\scripts\capability-router.py `
+  --prompt '生成一个3秒蓝底白圆的MP4视频' --task-id 'video-demo'
+
+# 已确认本次任务文本非敏感且允许发送后，实际派发并等待附件
+python skills\task-model-routing\scripts\capability-router.py `
+  --prompt '生成一个3秒蓝底白圆的MP4视频' --task-id 'video-demo' `
+  --dispatch-muse --non-sensitive --approved-for-muse
+```
+
+结果不明的等待请求会保留已创建的任务 ID，用 `--resume-task task_xxx` 续查，不能重新
+创建。完整参数、混合任务拆分和验收记录见 [Muse 能力路由说明](docs/muse-capability-routing.md)。
+真实验收任务 `task_b18c200d3bc9` 已从该统一入口生成并回传 2 秒 H.264 MP4 和 JPG 封面。
+
 ## Muse 委派与在线排障
 
 Muse 是独立外部文本入口。只有同时满足“本次选定的资料范围、内容非敏感、明确允许发送”三个条件时才可委派；用户只说“可以用 Muse”不构成发送其他项目资料的许可。Muse 的 HTTP 文本 MCP 与已打开浏览器的 MCP 是不同链路，不能用一条链路成功推断另一条可用。

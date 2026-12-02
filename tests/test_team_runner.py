@@ -182,6 +182,60 @@ class TeamRunnerTest(unittest.TestCase):
         self.assertEqual(record["checks"][0]["exitCode"], 0)
         self.assertIn("before drift", record["checks"][0]["output"])
 
+    def test_prompt_rules_and_staged_approval_rework_flow(self):
+        prompts = []
+        self.build["checks"] = [[sys.executable, "-c",
+                                 "import feature; assert feature.RESULT in (1, 2)"]]
+        def invoke(task, prompt, *args):
+            prompts.append((task["kind"], task.get("round", 0), prompt))
+            if task["kind"] == "review":
+                return self.response({"approved": bool(task.get("round")),
+                                      "findings": [] if task.get("round") else ["Issue"]})
+            value = 2 if task.get("round") else 1
+            return self.response({"summary": "Implemented feature",
+                                  "files": [{"path": "feature.py", "content": f"RESULT = {value}\n"}]})
+
+        model = Mock(side_effect=invoke)
+        paused = self.run_team(model, auto_approve=False)
+        self.assertEqual([entry[0] for entry in prompts], ["implement"])
+        self.assertIn("实现规则", prompts[0][2])
+        self.assertNotIn("审查规则", prompts[0][2])
+        self.assertIn("你没有 shell 或仓库工具", prompts[0][2])
+        self.assertIn("requirements", prompts[0][2])
+        self.assertEqual((paused["status"], paused["tasks"]["build"]["status"]),
+                         ("paused", "awaiting_review"))
+        self.assertTrue(self.state.exists())
+        self.assertFalse(self.output.exists())
+        record = paused["tasks"]["build"]
+        self.assertTrue(Path(record["proposalManifest"]).is_file())
+        receipt = self.approve("build", record["proposalSha256"])["tasks"]["build"]
+        self.assertEqual(receipt["status"], "approved")
+        self.assertFalse(self.output.exists())
+        first_run = self.run_team(model, resume=True)
+        self.assertEqual([entry[0] for entry in prompts], ["implement", "review"])
+        self.assertIn("审查规则", prompts[1][2])
+        self.assertIn("只读审查", prompts[1][2])
+        self.assertNotIn("实现规则", prompts[1][2])
+        self.assertEqual(first_run["status"], "failed")
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "RESULT = 1\n")
+
+        team.manage_saved_team(self.plan, self.state, action="rework",
+                               task_id="build", reason="Issue")
+        rework = self.run_team(model, resume=True, auto_approve=False)
+        rework_prompt = prompts[-1][2]
+        self.assertEqual((prompts[-1][0], prompts[-1][1]), ("implement", 1))
+        self.assertIn("你没有 shell 或仓库工具", rework_prompt)
+        self.assertIn("Issue", rework_prompt)
+        self.assertEqual((rework["status"], rework["tasks"]["build"]["status"]),
+                         ("paused", "awaiting_review"))
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "RESULT = 1\n")
+        self.approve("build", rework["tasks"]["build"]["proposalSha256"])
+        final = self.run_team(model, resume=True)
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(self.output.read_text(encoding="utf-8"), "RESULT = 2\n")
+        self.assertEqual([call.args[0]["kind"] for call in model.call_args_list],
+                         ["implement", "review", "implement", "review"])
+
     def test_check_timeout_blocks_replay(self):
         self.build["checks"] = [[sys.executable, "-c", "import time; time.sleep(5)"]]
         with self.assertRaisesRegex(team.TeamError, "检查超时"):
