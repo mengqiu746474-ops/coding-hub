@@ -8,6 +8,8 @@
 媒体附件。`muse_media` 不进入模型 catalog，也不作为 `coding-team-auto` 的代码提案成员。
 完整命令与真实视频验收见 `docs/muse-capability-routing.md`。
 
+Coding Hub 插件的 `route --execute` 运行本地目录预览。需要核对实时目录时，直接运行下文的 `model-router.py --dry-run`。团队实际派发走 `team.py run`，使用当次目录和健康状态，并在任务记录中保留请求与响应的模型标识。
+
 ## 动态模型路由
 
 先读取当次模型目录，再分配角色。固定模型表只能作为偏好顺序，不能覆盖“当前是否存在、窗口是否足够、是否支持工具和所需输入模态”。项目路由器会把实时 `/v1/models` 与本地 catalog 合并，并应用健康状态：
@@ -25,11 +27,23 @@ python skills/task-model-routing/scripts/model-router.py `
 
 # 完全不联网，仅查看本地候选
 python skills/task-model-routing/scripts/model-router.py --offline
+
+# 查看自定义模型、Powertools 同步状态与池拆分
+python skills/task-model-routing/scripts/model-router.py custom-models status
+
+# 将自定义渠道与宿主原生档位纳入候选预览
+python skills/task-model-routing/scripts/model-router.py --dry-run --include-host-native
 ```
+
+### 自定义模型与双池分流
+
+- `custom-models.json`（位于 `CODING_HUB_STATE_DIR` 或 `~/.codex/coding-hub/`）保存手工新增渠道（OpenAI Chat / Responses、Anthropic、Gemini）、`modelMapping`（`别名=上游模型`）与 Powertools 引用；禁止持久化明文密钥，运行期仅在内存中读取环境变量 `tokenEnv` 或本机 Powertools `ai-providers.json`。
+- **混合与回退规则**：路由器存在已启用的自定义 API 时，`auto` 模式会在满足角色硬条件与独立审查隔离前提下与本地模型一起混合分配任务（亦可按角色指定 `custom` / `local` / `local-gateway` / `host-native`）；路由器不存在可用自定义 API 时，自动默认分配本地模型（残余 `custom` 角色配置也会自动回退并给出告警）。
+- `host-native/pro`、`host-native/flash`、`host-native/flash_lite` 标注为 `host-subagent` 传输方式，供主代理决策调用宿主内置子代理；纯 HTTP 团队执行器（`team.py` / `model-router.py execute`）不直接调用宿主内置模型。
 
 选择顺序是：模型当前存在 → 满足上下文、文本、工具、图像输入等硬条件 → 未处于阻塞健康状态 → 首选顺序/评分。首选项消失或不符合硬条件时，输出中的 `selected`、`fallbackUsed`、`degradation` 和 `candidates` 会说明实际选择与降级原因。不要把输出当作永久配置；账户、模型名、窗口或网关路由变化后重新运行。
 
-`--probe` 只证明当次最小文本请求成功，不证明代码质量、工具调用、长上下文或视觉能力。401 是 provider 级认证失败，立即停止模型级重试；400/403/404/408/429/5xx 或空响应进入单模型冷却并换候选。网络超时只对当前模型重试一次。执行请求不携带 `tools`，并要求 `store=False`。AgentTeams 网关 provider 名必须显式提供，不能把 Codex 内部 provider `codex_local_access` 直接填进 `spec.modelProvider`。
+`--probe` 以完成的非空文本回复作为当次可用证据。探针输出上限耗尽时，保留未验证状态。实际执行收到空回复、失败终态或未完成回复时，会记录原因并按剩余预算改选候选。401 会立即阻止当前供应商的后续模型请求。执行使用 `store=False`，文本探针的结果仅覆盖当次文本链路。AgentTeams 网关的 provider 名应使用实际网关配置值。
 
 ## 当次观测
 
@@ -42,11 +56,11 @@ python skills/task-model-routing/scripts/model-router.py --offline
 | 需求 | 角色 | 候选与选择条件 |
 | --- | --- | --- |
 | 总规划、分工与验收 | manager / team_leader | 上下文和工具足够、规划与整合实测可靠；Sol、DeepSeek Pro、Astra、Kimi Pro 等当前可用候选 |
-| 明确代码、脚本、文本变换 | coding_implementer | Luna、Reserve，或 DeepSeek/GLM/MiniMax Flash 等已验证编码模型；看编辑、检查与时效 |
-| 跨模块实现、根因和较多上下文 | 主代理或 coding_investigator；定位/实现可由同一执行者完成 | Sol、DeepSeek Pro、Kimi、GLM 或其他可用模型；核验调用链理解和工具表现 |
+| 跨文件实现、复杂变更或返工成本较高 | coding_implementer | 当前策略先评估 Astra，随后是 Sol、DeepSeek Pro、Kimi Pro 等合格候选。项目可按任务指定模型 |
+| 跨模块定位、根因调查和大上下文 | 主代理或 coding_investigator | DeepSeek Pro、Sol、Kimi、GLM 等候选。按调用链、上下文和实际工具能力选择 |
 | 难解方案、边界或高风险审查 | coding_reviewer 或主代理 | Astra、Sol 或其他本项目表现可靠的模型；按证据决定推理档，不自动最大档 |
 | 小脚本、批量文本、低风险检查 | fast_worker | Flash、Mini 或 Terra 等当前可用轻量候选；仍需检查实际结果 |
-| 截图理解、交互检查、视觉策划 | visual_planner | Terra 或其他已验证视觉模型 或其他当前入口已确认能查看真实像素的模型做截图验收；浏览器 DOM 与交互核验单独报告；纯文本模型可只做文案和结构 |
+| 截图理解、交互检查、视觉策划 | visual_planner | Terra 或其他当前入口可查看真实像素的模型。用浏览器核对 DOM 与交互 |
 | 非敏感草案、备选方案、文本审阅 | muse_text_delegate | Muse 文本 MCP；其他文本模型也可承担 |
 | 新位图、视频或音频生成 | `muse_media` 或其他真实媒体工具 | 先经统一能力入口；Muse 走已验收的 mxbridge，必须检查实际附件；名称、目录模态与同步不证明生成能力 |
 

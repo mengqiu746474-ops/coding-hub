@@ -14,6 +14,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,14 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 MODEL_ROUTER = HERE / "model-router.py"
+hub_observer = None
+with suppress(Exception):
+    spec = importlib.util.spec_from_file_location("hub_observer", HERE / "hub_observer.py")
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    hub_observer = observer
+
+
 SECRET_TEXT = re.compile(
     r"(?i)(authorization\s*[:=]\s*bearer\s+|"
     r"(?:api[_-]?key|access[_-]?token|bearer[_-]?token|cookie|password|secret)"
@@ -153,26 +162,42 @@ def assert_muse_authorized(prompt: str, non_sensitive: bool, approved: bool) -> 
         raise CapabilityRouteError("任务文本疑似包含凭据，拒绝发送给 Muse")
 
 
-def wait_task(client: MxbridgeClient, task_id: str, wait_seconds: float) -> dict[str, Any]:
-    result = client.call(
-        "mb_task_wait",
-        {"task_id": task_id, "timeout_seconds": wait_seconds},
-        timeout=wait_seconds + 15,
-    )
-    task = result.get("task") or {}
-    terminal = bool(result.get("terminal"))
-    status = task.get("status")
-    artifacts = task.get("artifacts") or []
-    return {
-        "taskId": task_id,
-        "terminal": terminal,
-        "status": status,
-        "result": task.get("result") or "",
-        "error": task.get("error") or "",
-        "artifacts": artifacts,
-        "attachments": task.get("attachments") or [],
-        "accepted": bool(terminal and status == "completed" and artifacts),
-    }
+def wait_task(
+    client: MxbridgeClient, task_id: str, wait_seconds: float, *, project: Path | None = None
+) -> dict[str, Any]:
+    activity = hub_observer.activity(
+        source="muse", agent_id=task_id, model=None, project=project,
+        role="muse_media", task_id=task_id, status="waiting",
+    ) if hub_observer else nullcontext()
+    with activity as lease:
+        if lease is not None:
+            hub_observer.set_outcome(lease, "unknown")
+        result = client.call(
+            "mb_task_wait",
+            {"task_id": task_id, "timeout_seconds": wait_seconds},
+            timeout=wait_seconds + 15,
+        )
+        task = result.get("task") or {}
+        terminal = bool(result.get("terminal"))
+        status = task.get("status")
+        artifacts = task.get("artifacts") or []
+        accepted = bool(terminal and status == "completed" and artifacts)
+        if lease is not None:
+            if accepted:
+                hub_observer.set_outcome(lease, "succeeded")
+            elif terminal:
+                outcome = "invalid_response" if status == "completed" else "failed"
+                hub_observer.set_outcome(lease, outcome)
+        return {
+            "taskId": task_id,
+            "terminal": terminal,
+            "status": status,
+            "result": task.get("result") or "",
+            "error": task.get("error") or "",
+            "artifacts": artifacts,
+            "attachments": task.get("attachments") or [],
+            "accepted": accepted,
+        }
 
 
 def dispatch_muse(
@@ -182,6 +207,7 @@ def dispatch_muse(
     route_task_id: str,
     media_types: list[str],
     wait_seconds: float,
+    project: Path | None = None,
 ) -> dict[str, Any]:
     tags = ["muse", "media", *media_types]
     created = client.call(
@@ -198,7 +224,7 @@ def dispatch_muse(
     if not isinstance(task_id, str) or not task_id:
         raise CapabilityRouteError("mxbridge 未返回新任务 ID；请先查任务板，不要重发")
     try:
-        return wait_task(client, task_id, wait_seconds)
+        return wait_task(client, task_id, wait_seconds, project=project)
     except CapabilityRouteError as exc:
         raise CapabilityRouteError(
             f"{exc}；已创建任务 {task_id}，核实后使用 "
@@ -249,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--prompt")
     source.add_argument("--input-file", type=Path)
     parser.add_argument("--resume-task", help="只等待既有 mxbridge 任务，绝不重新创建")
-    parser.add_argument("--project", type=Path, default=Path.cwd())
+    parser.add_argument("--project", type=Path)
     parser.add_argument(
         "--task-id",
         default="route-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -277,7 +303,10 @@ def main(argv: list[str] | None = None) -> int:
             "role": "muse_media",
             "executor": "mxbridge",
             "resumed": True,
-            "dispatch": wait_task(client, args.resume_task, args.wait_seconds),
+            "dispatch": wait_task(
+                client, args.resume_task, args.wait_seconds,
+                project=args.project.resolve() if args.project else None,
+            ),
         }
     else:
         if args.input_file:
@@ -286,9 +315,10 @@ def main(argv: list[str] | None = None) -> int:
             prompt = args.prompt or ""
         if not prompt.strip():
             raise CapabilityRouteError("请用 --prompt 或 --input-file 提供任务")
+        project = (args.project or Path.cwd()).resolve()
         document = route_document(
             prompt,
-            project=args.project,
+            project=project,
             task_id=args.task_id,
             team_role=args.team_role,
             offline_teams=args.offline_teams,
@@ -302,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
                 route_task_id=args.task_id,
                 media_types=document["capability"]["mediaTypes"],
                 wait_seconds=args.wait_seconds,
+                project=project,
             )
         elif args.dispatch_muse:
             document["nextAction"] = "not_media_generation_no_muse_task_created"

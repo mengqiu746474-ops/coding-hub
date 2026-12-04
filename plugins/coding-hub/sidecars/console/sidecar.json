@@ -1,0 +1,27 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "PYTHONIOENCODING": "utf-8",
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Coding Hub 控制台",
+  "description": "编程综合体实时侧栏面板：Powertools 与自定义模型接入、双池混合作业分流预览、团队任务与审查设置。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "Coding Hub",
+    "views": [
+      {
+        "path": "/?view=custom-models",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Coding Hub 控制台"
+      }
+    ]
+  }
+}

@@ -39,6 +39,10 @@ class TeamUpgradeFlowTests(unittest.TestCase):
         return team.execute_team(self.plan, self.state, resume=True, approval=("build", digest))
 
     def test_real_file_rework_round_preserves_usage_and_artifact_versions(self):
+        self.plan["tasks"][0]["checks"] = [[
+            sys.executable, "-B", "-c",
+            "import feature; assert feature.VALUE == 2, 'fix failing VALUE test'",
+        ]]
         seen = []
         def invoke(task, prompt, *args):
             seen.append((task["id"], prompt))
@@ -52,20 +56,26 @@ class TeamUpgradeFlowTests(unittest.TestCase):
                 self.assertIn("VALUE = 1", prompt)
                 self.assertIn("fix failing VALUE test", prompt)
             return self.reply({"summary": "fixture implementation", "files": [{"path": "feature.py", "content": f"VALUE = {value}\n"}]})
-        state = team.execute_team(self.plan, self.state, invoke=invoke)
+        state = team.execute_team(self.plan, self.state, invoke=invoke, manual_review=True)
+        self.assertEqual((state["status"], state["tasks"]["build"]["status"]),
+                         ("paused", "awaiting_review"))
+        old_digest = state["tasks"]["build"]["proposalSha256"]
+        self.assertFalse((self.project / "feature.py").exists())
         self.approve(state)
         state = team.execute_team(self.plan, self.state, resume=True, invoke=invoke)
-        self.assertEqual(state["tasks"]["build"]["status"], "failed")
-        self.assertEqual(state["tasks"]["review"]["status"], "blocked")
-        old_digest = state["tasks"]["build"]["proposalSha256"]
-        state = team.manage_saved_team(self.plan, self.state, action="rework", task_id="build", reason="fix failing VALUE test")
-        self.assertEqual(state["requestsUsed"], 1)
-        self.assertNotIn("approval", state["tasks"]["build"])
-        state = team.execute_team(self.plan, self.state, resume=True, invoke=invoke)
+        self.assertEqual((state["status"], state["tasks"]["build"]["status"]),
+                         ("paused", "awaiting_review"))
+        self.assertEqual(state["qualityGate"], "manual")
+        self.assertEqual(state["tasks"]["build"]["round"], 1)
+        self.assertEqual(state["tasks"]["build"]["reworkCount"], 1)
+        self.assertEqual(state["tasks"]["review"]["status"], "pending")
+        self.assertEqual(state["requestsUsed"], 2)
+        self.assertEqual((self.project / "feature.py").read_text(encoding="utf-8"), "VALUE = 1\n")
         self.assertNotEqual(old_digest, state["tasks"]["build"]["proposalSha256"])
         self.approve(state)
         state = team.execute_team(self.plan, self.state, resume=True, invoke=invoke)
         self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["qualityGate"], "manual")
         self.assertEqual([entry[0] for entry in seen], ["build", "build.r1", "review.r1"])
         self.assertEqual(state["requestsUsed"], 3)
         report = team.load_extension("usage").usage_report(state)
@@ -82,9 +92,9 @@ class TeamUpgradeFlowTests(unittest.TestCase):
             marker = re.findall(r"[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f-]{27,}", prompt)[-1]
             return self.reply(marker) | {"text": marker}
         state = team.manage_saved_team(self.plan, self.state, action="health", invoke=healthy)
-        self.assertEqual(state["requestsUsed"], 2)
+        self.assertEqual(state["requestsUsed"], 3)
         self.assertTrue(state["probes"][0]["healthy"])
-        self.assertEqual(team.load_extension("usage").usage_report(state)["totals"]["attempts"], 2)
+        self.assertEqual(team.load_extension("usage").usage_report(state)["totals"]["attempts"], 3)
         def unknown(*args):
             raise TimeoutError()
         with self.assertRaisesRegex(team.TeamError, "结果未知"):
@@ -95,16 +105,21 @@ class TeamUpgradeFlowTests(unittest.TestCase):
     def test_rejected_unapplied_proposal_has_file_hash_receipt(self):
         def first(task, *args):
             return self.reply({"summary": "draft", "files": [{"path": "feature.py", "content": "VALUE = 1\n"}]})
-        state = team.execute_team(self.plan, self.state, invoke=first)
+        state = team.execute_team(self.plan, self.state, invoke=first, manual_review=True)
         proposed_hash = state["tasks"]["build"]["proposalFiles"]["feature.py"]
+        self.assertEqual((state["status"], state["qualityGate"]), ("paused", "manual"))
         self.assertFalse((self.project / "feature.py").exists())
         team.manage_saved_team(self.plan, self.state, action="rework", task_id="build", reason="reject bad draft")
         def repair(task, prompt, *args):
             self.assertIn(proposed_hash, prompt)
             self.assertIn("previousFiles", prompt)
             return self.reply({"summary": "fixed", "files": [{"path": "feature.py", "content": "VALUE = 2\n"}]})
-        state = team.execute_team(self.plan, self.state, resume=True, invoke=repair)
+        state = team.execute_team(
+            self.plan, self.state, resume=True, invoke=repair, manual_review=True,
+        )
         self.assertEqual(state["tasks"]["build"]["status"], "awaiting_review")
+        self.assertEqual(state["qualityGate"], "manual")
+        self.assertFalse((self.project / "feature.py").exists())
 
     def test_member_and_round_namespaces_do_not_collide(self):
         self.assertNotEqual(team.task_revision({"id": "build"}, {"round": 1})["id"],
@@ -150,4 +165,4 @@ class TeamUpgradeFlowTests(unittest.TestCase):
         for _ in range(2):
             state = team.manage_saved_team(self.plan, self.state, action="health", invoke=healthy)
         self.assertNotEqual(ids[0], ids[1])
-        self.assertEqual(state["requestsUsed"], 3)
+        self.assertEqual(state["requestsUsed"], 4)

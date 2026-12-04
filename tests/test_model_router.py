@@ -251,8 +251,9 @@ class RouterTests(unittest.TestCase):
             )
 
             failure = router.ApiRequestError("HTTP 401", status=401)
-            with mock.patch.object(
-                router, "fetch_live_models", side_effect=failure
+            with (
+                mock.patch.object(router, "fetch_live_models", side_effect=failure),
+                mock.patch.object(router, "request_json") as post,
             ):
                 code = router.route_main(
                     [
@@ -264,7 +265,7 @@ class RouterTests(unittest.TestCase):
                         str(config_path),
                         "--health-state",
                         str(state_path),
-                        "--dry-run",
+                        "--probe",
                         "--format",
                         "json",
                         "--output",
@@ -276,6 +277,8 @@ class RouterTests(unittest.TestCase):
             document = json.loads(output_path.read_text(encoding="utf-8"))
 
             self.assertEqual(code, 2)
+            post.assert_not_called()
+            self.assertIsNone(document["roles"]["worker"]["selected"])
             self.assertEqual(
                 state["providers"]["test-provider"]["providerStatus"]["state"],
                 "auth_error",
@@ -502,6 +505,75 @@ class ExecutionTests(unittest.TestCase):
             checkpoint["sourceWorker"]["model"],
             "primary",
         )
+
+    def test_probe_requires_completed_assistant_text(self):
+        for response in (
+            {}, {"status": "failed", "output_text": "partial"},
+            {"error": {"message": "private"}, "output_text": "partial"},
+            {"status": "queued", "output_text": "partial"},
+            {"output": [{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "notes"}]}]},
+            {"output": [{"role": "user", "content": [{"text": "echoed prompt"}]}]},
+        ):
+            with self.subTest(response=response):
+                health = router.empty_health_state()
+                models = model_map(make_model("primary"), make_model("secondary"))
+                with mock.patch.object(router, "request_json", side_effect=[response, self.response]):
+                    records, blocked = router.probe_candidates(
+                        self.settings, self.policy, models, health, requested_roles=["worker"],
+                        max_candidates=2, probe_limit=2, probe_timeout=1, probe_max_output_tokens=64,
+                    )
+                self.assertFalse(blocked)
+                self.assertEqual([record["state"] for record in records], ["unavailable", "healthy"])
+                selected = router.select_execution_role(
+                    self.policy, models, provider=self.settings.provider, health_state=health,
+                    role_id="worker", max_candidates=2,
+                )["selected"]
+                self.assertEqual(selected["model"], "secondary")
+
+    def test_zero_probe_budget_and_provider_auth_block_prevent_further_posts(self):
+        models = model_map(make_model("primary"), make_model("secondary"))
+        health = router.empty_health_state()
+        def probe(limit):
+            return router.probe_candidates(
+                self.settings, self.policy, models, health, requested_roles=["worker"],
+                max_candidates=2, probe_limit=limit, probe_timeout=1, probe_max_output_tokens=64,
+            )
+        with mock.patch.object(router, "request_json", side_effect=router.ApiRequestError("auth", status=401)) as post:
+            self.assertEqual(probe(0), ([], False))
+            post.assert_not_called()
+            _, blocked = probe(2)
+            self.assertTrue(blocked)
+            post.assert_called_once()
+            selected = router.select_execution_role(
+                self.policy, models, provider=self.settings.provider, health_state=health,
+                role_id="worker", max_candidates=2,
+            )["selected"]
+            self.assertIsNone(selected)
+            probe(2)
+            post.assert_called_once()
+
+    def test_output_limit_is_inconclusive_for_model_health(self):
+        truncated = {
+            "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "output_text": "partial", "usage": {"output_tokens": 64},
+        }
+        models = model_map(make_model("primary"), make_model("secondary"))
+        health = router.empty_health_state()
+        with mock.patch.object(router, "request_json", return_value=truncated):
+            records, _ = router.probe_candidates(
+                self.settings, self.policy, models, health, requested_roles=["worker"],
+                max_candidates=1, probe_limit=1, probe_timeout=1, probe_max_output_tokens=64,
+            )
+        self.assertEqual(records[0]["state"], "unknown")
+        self.assertIsNone(router.get_model_health(health, self.settings.provider, "primary"))
+        result, request = self.execute(models, [truncated, self.response], health_state=health,
+                                       requested_model="primary", max_attempts=2)
+        self.assertEqual([c.kwargs["payload"]["model"] for c in request.call_args_list],
+                         ["primary", "secondary"])
+        self.assertEqual(result["text"], "completed")
+        self.assertEqual(result["attempts"][0]["usage"]["outputTokens"], 64)
+        self.assertIn("max_output_tokens", result["selected"]["fallbackReason"])
+        self.assertIsNone(router.get_model_health(health, self.settings.provider, "primary"))
 
     def test_restored_checkpoint_context_is_sent_to_available_model(self):
         checkpoint_module.save_checkpoint(
@@ -905,6 +977,82 @@ class ExecutionTests(unittest.TestCase):
 
         self.assertEqual(code, 7)
         run.assert_called_once_with(["--role", "worker"])
+
+    def test_strict_requested_blocks_fallback_and_failover_checkpoint(self):
+        models = model_map(
+            make_model("primary"),
+            make_model("secondary"),
+        )
+        # 1. Missing model
+        res_missing, req_missing = self.execute(
+            models, [], requested_model="missing-seat", strict_requested=True, max_attempts=2,
+        )
+        self.assertEqual(res_missing["status"], "model_unavailable")
+        self.assertEqual(req_missing.call_count, 0)
+        self.assertEqual(res_missing["sessionAction"]["action"], "substituteSeat")
+        self.assertFalse(self.checkpoint_path.exists())
+
+        # 2. Model in cooldown
+        cooldown_health = router.empty_health_state()
+        router.set_model_health(
+            cooldown_health,
+            self.settings.provider,
+            "primary",
+            router.health_record_for_http(503, reason="down"),
+        )
+        res_cool, req_cool = self.execute(
+            models, [], requested_model="primary", strict_requested=True,
+            max_attempts=2, health_state=cooldown_health,
+        )
+        self.assertEqual(res_cool["status"], "model_unavailable")
+        self.assertEqual(req_cool.call_count, 0)
+        self.assertFalse(self.checkpoint_path.exists())
+
+        # 3a. Single default provider auth_error blocked -> "blocked"
+        blocked_health = router.empty_health_state()
+        router.set_provider_health(
+            blocked_health,
+            self.settings.provider,
+            router.health_record_for_http(401, reason="bad key"),
+        )
+        res_prov, req_prov = self.execute(
+            models, [], requested_model="primary", strict_requested=True,
+            max_attempts=2, health_state=blocked_health,
+        )
+        self.assertEqual(res_prov["status"], "blocked")
+        self.assertEqual(req_prov.call_count, 0)
+
+        # 3b. Alternate custom provider auth_error with healthy local backup -> "model_unavailable" (no fallback!)
+        import dataclasses
+        alt_model = dataclasses.replace(
+            make_model("alt::c1"), pool="custom", provider_id="alt", upstream_model="c1",
+        )
+        multi_models = model_map(make_model("secondary"), alt_model)
+        alt_blocked = router.empty_health_state()
+        router.set_provider_health(
+            alt_blocked, "alt", router.health_record_for_http(401, reason="alt bad key"),
+        )
+        res_alt, req_alt = self.execute(
+            multi_models, [], requested_model="alt::c1", strict_requested=True,
+            max_attempts=2, health_state=alt_blocked,
+            custom_providers={"alt": {"id": "alt", "baseUrl": "https://alt.invalid/v1", "wireApi": "responses", "apiKey": "k"}},
+        )
+        self.assertEqual(res_alt["status"], "model_unavailable")
+        self.assertEqual(req_alt.call_count, 0)
+
+        # 4. Runtime HTTP 503 with max_attempts=2 must not fall back or write failover checkpoint
+        res_http, req_http = self.execute(
+            models,
+            [router.ApiRequestError("HTTP 503", status=503), self.response],
+            requested_model="primary",
+            strict_requested=True,
+            max_attempts=2,
+        )
+        self.assertEqual(res_http["status"], "failed")
+        self.assertEqual(req_http.call_count, 1)
+        self.assertEqual([att["model"] for att in res_http["attempts"]], ["primary"])
+        self.assertIsNone(res_http["checkpoint"])
+        self.assertFalse(self.checkpoint_path.exists())
 
 
 class McpDelegateTests(unittest.TestCase):

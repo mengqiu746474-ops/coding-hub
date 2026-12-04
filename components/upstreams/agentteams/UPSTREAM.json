@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "id": "agentteams",
+  "name": "AgentTeams",
+  "upstreamUrl": "https://github.com/agentscope-ai/AgentTeams.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "cc02c2a1d5da436ef2c4266b51b7a8fc19fa046d",
+  "currentVersion": "v1.2.9",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T14:31:12.242Z",
+  "lastRemoteCommit": "cc02c2a1d5da436ef2c4266b51b7a8fc19fa046d",
+  "lastUpdatedAt": "2026-12-02T14:31:12.242Z",
+  "vendoredAt": "2026-12-02T14:31:12.242Z",
+  "sourceTreeSha256": "f4f59213ecf71ffe9f55ebdb96c7be3d17c4a931e76a08dbe84140468815d505",
+  "sourceFileCount": 2225,
+  "sourceBytes": 29782044,
+  "license": "Apache-2.0",
+  "licenseFile": "LICENSE",
+  "licenseSha256": "9a67ddda91f085ec2d06c54fcc2f3a93c3748cd03f0b8317e6efae13615d440d",
+  "noticeFile": null,
+  "submodules": [
+    {
+      "path": "deepseek-harness",
+      "url": "https://github.com/agentteams-group/agentteams-harness-deepseek.git",
+      "commit": "6f138ff478edb688fc550448a9c5cba127c9332e"
+    },
+    {
+      "path": "hermes",
+      "url": "https://github.com/agentteams-group/agentteams-harness-hermes.git",
+      "commit": "bad72927e0bfc6fb5cfa71f1c468215fcc690d49"
+    },
+    {
+      "path": "openhuman",
+      "url": "https://github.com/agentteams-group/agentteams-harness-openhuman.git",
+      "commit": "a1f1a543060870114ef1059fb7087c77d8747426"
+    },
+    {
+      "path": "qwenpaw",
+      "url": "https://github.com/agentteams-group/agentteams-harness-qwenpaw.git",
+      "commit": "5ff0a7de4f5e09fae0d0fc28f89fa1eafcc3e1e8"
+    },
+    {
+      "path": "worker",
+      "url": "https://github.com/agentteams-group/agentteams-harness-openclaw.git",
+      "commit": "149b8829c0046feec33c62037555c681c7442dde"
+    }
+  ],
+  "symlinkConversions": [
+    {
+      "path": "plugins/agentteams-teamharness/contracts",
+      "gitMode": "120000",
+      "target": "../teamharness/contracts",
+      "resolvedPath": "plugins/teamharness/contracts",
+      "storage": "regular-file",
+      "sha256": "72565f0cba9d583beffd19ed8aaac3267963c28f0f3783ae67aad883c7bb42f7"
+    },
+    {
+      "path": "plugins/agentteams-teamharness/mcp",
+      "gitMode": "120000",
+      "target": "../teamharness/mcp",
+      "resolvedPath": "plugins/teamharness/mcp",
+      "storage": "regular-file",
+      "sha256": "dd8685a1ae199d6c9c7a11064bccf728246791d53bbd83004eda7de85aca1630"
+    },
+    {
+      "path": "plugins/agentteams-teamharness/prompts",
+      "gitMode": "120000",
+      "target": "../teamharness/prompts",
+      "resolvedPath": "plugins/teamharness/prompts",
+      "storage": "regular-file",
+      "sha256": "6bcbd6b694a0227379b851930a97f447326ae32fd8114aec8a2efc04f34d74a6"
+    },
+    {
+      "path": "plugins/agentteams-teamharness/skills",
+      "gitMode": "120000",
+      "target": "../teamharness/skills",
+      "resolvedPath": "plugins/teamharness/skills",
+      "storage": "regular-file",
+      "sha256": "2d32b0ff775eac0fdb8a62b4f59b6a30afe23a3635200a3cba2751d12cc3221b"
+    }
+  ],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "cc02c2a1d5da436ef2c4266b51b7a8fc19fa046d",
+      "toVersion": "v1.2.9",
+      "at": "2026-12-02T14:31:12.242Z",
+      "licenseChanged": false
+    }
+  ]
+}

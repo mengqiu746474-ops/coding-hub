@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "components": {
+    "superpowers": {
+      "purpose": "把复杂开发需求转成有澄清、设计、计划和验证证据的工程流程。",
+      "description": "Superpowers 提供一组面向软件开发的方法与技能，强调先明确问题和设计，再通过计划、测试驱动、子代理执行、系统调试与完成前验证推进实现。",
+      "features": [
+        "从需求澄清和设计评审开始，减少直接编码带来的返工",
+        "把实现拆成可检查的计划，并以测试和实际验证约束完成状态",
+        "提供系统调试、子代理执行和完成前核验等工作流"
+      ],
+      "hubUsage": "已适配。Coding Hub 有七个改编技能；源码快照存在不等于上游全部技能已经安装、信任或启用。",
+      "lastCheck": null
+    },
+    "voltagent-subagents": {
+      "purpose": "为 Codex 提供可按专业方向选择和显式委派的子代理角色资料。",
+      "description": "VoltAgent Codex Subagents 收集按目标和任务领域组织的专业子代理定义，涵盖 176 个以上角色和 13 类任务方向。",
+      "features": [
+        "按研究、工程、审查等目标查找合适的专业角色",
+        "使用 Codex 的 TOML 角色配置表达职责、模型和沙箱边界",
+        "需要把选中的角色复制到本地 .codex/agents 并显式委派"
+      ],
+      "hubUsage": "角色模板参考。用于选择和定义职责；是否分配、采用什么模型及能使用哪些工具，由本次任务决定。",
+      "lastCheck": null
+    },
+    "ponytail": {
+      "purpose": "用最小充分实现和严格验证约束软件设计、执行与审查。",
+      "description": "Ponytail 强调先理解现有代码并优先复用，选择标准库、原生能力、已有依赖或最小实现，同时保留验证、错误处理、安全和可访问性要求。",
+      "features": [
+        "在改动前识别现有实现、依赖和可复用边界",
+        "避免无关抽象和重复能力，但不削减正确性与验证",
+        "提供 review、audit 和 technical debt 等审查方法"
+      ],
+      "hubUsage": "最小完整改动原则已用于团队计划、执行与审查；独立插件的安装状态在下方接入信息中单独显示。",
+      "lastCheck": null
+    },
+    "agentteams": {
+      "purpose": "提供多代理在共享房间中协作的完整运行时框架。",
+      "description": "AgentTeams 采用 Manager-Workers 架构，让多个 Agent 容器在 Matrix 房间中协作，并围绕共享文件、人工介入、审计和网关凭据隔离提供完整部署方案。",
+      "features": [
+        "Manager-Workers 角色编排与任务协作",
+        "基于 Matrix/Element、MinIO、Higress 等组件的运行环境",
+        "支持人工介入、审计、跨运行时协作和网关凭据隔离"
+      ],
+      "hubUsage": "框架参考。综合体借鉴其任务协作、恢复和审计设计；保留源码不等于已经部署上游完整服务。",
+      "lastCheck": null
+    },
+    "context-mode": {
+      "purpose": "把大型工具输出保存到本地索引库，减少上下文占用并支持按需恢复。",
+      "description": "context-mode 是本地的 Hook、MCP 与技能插件，将大型工具输出写入项目的 SQLite context.db，并提供索引、搜索、压缩恢复和 Code Mode。",
+      "features": [
+        "将大型输出写入项目本地 context.db",
+        "按索引、搜索和压缩方式按需取回上下文",
+        "通过 MCP 与 Code Mode 向代理提供工具",
+        "要求 Node 24.15.0 或更高版本；Windows 还需要 Git for Windows"
+      ],
+      "hubUsage": "插件须安装运行。源码快照存在不等于 Hook、MCP 和技能已经在 Codex 中信任并启用。",
+      "lastCheck": null
+    },
+    "plugin-eval": {
+      "purpose": "为 Codex 插件提供确定性分析、预算检查和基准运行工具。",
+      "description": "Plugin Eval 提供 analyze、budget 和 measurement 等本地检查，并可通过 benchmark 启动真实 Codex CLI 评估插件行为。",
+      "features": [
+        "分析插件结构、工具和配置",
+        "检查预算或体量约束并记录测量结果",
+        "以真实 Codex CLI 会话运行基准测试"
+      ],
+      "hubUsage": "插件须安装运行。benchmark 会真实执行 codex exec、产生费用并写入 .plugin-eval/runs/；Coding Hub 的检查流程不运行它。",
+      "lastCheck": null
+    },
+    "compound-engineering": {
+      "purpose": "把产品构思、计划、实现、审查和学习沉淀组织成连续工程循环。",
+      "description": "Compound Engineering 提供 38 个 Codex 原生技能，围绕 brainstorm、plan、build、review 和 capture learning 构成从问题到经验沉淀的闭环。",
+      "features": [
+        "从头脑风暴和问题定义进入实施计划",
+        "把实现与审查组织为可迭代工作流",
+        "将完成工作后的经验沉淀为后续可复用知识"
+      ],
+      "hubUsage": "插件须安装运行。仓库市场条目可见不等于该插件已经在 Codex 中安装并加载。",
+      "lastCheck": null
+    },
+    "apple-design-skill": {
+      "purpose": "为 Apple 平台和跨平台界面提供设计规范、可访问性与体验审查参考。",
+      "description": "Apple Design Skill 汇集 Apple Human Interface Guidelines 相关设计方法，用于审查信息架构、交互、视觉层级、可访问性和跨平台适配。",
+      "features": [
+        "依据 Apple Human Interface Guidelines 检查界面和交互",
+        "关注可访问性、视觉层级和清晰的操作反馈",
+        "为 iOS、macOS 与跨平台界面提供设计改进参考"
+      ],
+      "hubUsage": "用于界面设计与审查。本次控制台改版参考它的信息层次、排版和无障碍规范；技能源码已留仓，可在这里统一检查更新。",
+      "lastCheck": null
+    }
+  }
+}

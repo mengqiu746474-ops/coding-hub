@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "voltagent-subagents",
+  "name": "VoltAgent Codex Subagents",
+  "upstreamUrl": "https://github.com/VoltAgent/awesome-codex-subagents.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "9abe3279a0aa4ee518381af800ca1062398f5433",
+  "currentVersion": "main@9abe3279",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T14:31:12.242Z",
+  "lastRemoteCommit": "9abe3279a0aa4ee518381af800ca1062398f5433",
+  "lastUpdatedAt": "2026-12-02T14:31:12.242Z",
+  "vendoredAt": "2026-12-02T14:31:12.242Z",
+  "sourceTreeSha256": "97afb9dc43e8a8f77eaed475a1cbf998f940608c17bbfd0472c37b7d09dbff17",
+  "sourceFileCount": 192,
+  "sourceBytes": 445248,
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "licenseSha256": "0862a727415509d17206d78bfbfe2f6b142f2c2833283b457a6f0db972ee6ed3",
+  "noticeFile": null,
+  "submodules": [],
+  "symlinkConversions": [],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "9abe3279a0aa4ee518381af800ca1062398f5433",
+      "toVersion": "main@9abe3279",
+      "at": "2026-12-02T14:31:12.242Z",
+      "licenseChanged": false
+    }
+  ]
+}

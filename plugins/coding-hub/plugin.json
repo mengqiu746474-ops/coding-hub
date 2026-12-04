@@ -1,0 +1,12 @@
+{
+  "name": "coding-hub",
+  "displayName": "Coding Hub (编程综合体)",
+  "version": "0.8.1",
+  "description": "多平台兼容的编程综合体统一运行控制台插件：支持自定义模型与 Powertools 同步、自定义 API 与本地模型混合分流、自动团队、离线模型路由及 Sidecar 侧栏实时面板。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "查看当前自定义模型池与 Powertools 同步状态，并预览角色混合路由",
+    "运行 Coding Hub 环境体检（doctor）并查看各宿主连接状态",
+    "为当前本地项目规划并执行自动化开发团队任务"
+  ]
+}

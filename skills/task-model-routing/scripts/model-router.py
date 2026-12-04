@@ -26,10 +26,25 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections import deque
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+hub_observer = None
+with suppress(Exception):
+    spec = importlib.util.spec_from_file_location(
+        "hub_observer", Path(__file__).with_name("hub_observer.py")
+    )
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    hub_observer = observer
 
 
 SCHEMA_VERSION = 1
@@ -140,6 +155,14 @@ class ModelInfo:
     metadata_known: bool
     source: str
     availability: str = "unknown"
+    pool: str = "local"
+    channel: str = "local-gateway"
+    provider_id: str | None = None
+    upstream_model: str | None = None
+    execution_transport: str = "http-api"
+    protocol: str = "openai-responses"
+    preferred_roles: tuple[str, ...] = ()
+    host_subagent_model: str | None = None
 
     @property
     def is_image_generation_model(self) -> bool:
@@ -880,6 +903,8 @@ def role_acceptance(
         reasons.append("新模型缺少可用上下文或模态元数据")
     if model.availability == "local-only":
         warnings.append("未通过本次 /v1/models 实时确认，仅能作为离线候选")
+    elif model.execution_transport == "host-subagent":
+        warnings.append("宿主原生模型档位：需由当前对话宿主通过原生子代理执行，不走 team.py HTTP 接口")
     if health:
         health_state = str(health.get("state") or "")
         if health_state in BLOCKING_HEALTH_STATES:
@@ -916,7 +941,153 @@ def preference_score(
         score -= 5
     if model.supports_tools is None:
         score -= 5
+    if str(role.get("id")) in model.preferred_roles:
+        score += 35
     return score
+
+
+def load_custom_models_support() -> Any:
+    import custom_models  # type: ignore
+
+    return custom_models
+
+
+def default_state_dir() -> Path:
+    configured = os.environ.get("CODING_HUB_STATE_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        return (Path(codex_home).expanduser() / "coding-hub").resolve()
+    return (Path.home() / ".codex" / "coding-hub").resolve()
+
+
+def load_custom_store_for_cli(
+    explicit_path: Path | None,
+    *,
+    disabled: bool = False,
+    auto_enabled: bool = True,
+) -> tuple[dict[str, Any], str | None]:
+    cm = load_custom_models_support()
+    if disabled:
+        return cm.default_store(), None
+    if explicit_path is not None:
+        target = explicit_path.expanduser().resolve(strict=False)
+        if not target.is_file():
+            raise RouterError(f"找不到指定的自定义模型配置: {target}")
+        try:
+            parsed = json.loads(target.read_text(encoding="utf-8-sig"))
+            return cm.validate_store(parsed), None
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise RouterError(f"自定义模型配置无效: {exc}") from exc
+    if not auto_enabled:
+        return cm.default_store(), None
+    return cm.read_store(default_state_dir())
+
+
+def merge_custom_and_native_models(
+    base_models: dict[str, ModelInfo],
+    custom_store: dict[str, Any] | None,
+    *,
+    include_host_native: bool = False,
+) -> tuple[dict[str, ModelInfo], dict[str, dict[str, Any]], dict[str, str]]:
+    """Merge custom providers, alias mappings, and optional host-native tiers."""
+    cm = load_custom_models_support()
+    merged = dict(base_models)
+    alias_to_key: dict[str, str] = {k.casefold(): k for k in merged}
+    providers_by_id: dict[str, dict[str, Any]] = {}
+
+    if custom_store:
+        existing_folded = {k.casefold() for k in merged}
+        entries, providers_by_id, custom_aliases = cm.build_custom_catalog_entries(
+            custom_store, existing_folded
+        )
+        alias_to_key.update(custom_aliases)
+        for entry in entries:
+            key = entry["key"]
+            merged[key] = ModelInfo(
+                name=key,
+                context_window=entry.get("contextWindow"),
+                max_context_window=entry.get("contextWindow"),
+                auto_compact_token_limit=None,
+                max_output_tokens=entry.get("maxOutputTokens"),
+                input_modalities=entry.get("inputModalities"),
+                output_modalities=("text",),
+                tool_mode="function_calling" if entry.get("supportsTools", True) else None,
+                supports_tools=entry.get("supportsTools", True),
+                reasoning_levels=entry.get("reasoningLevels", ()),
+                visibility="list",
+                specialty="",
+                metadata_known=True,
+                source=entry.get("source", "custom"),
+                availability="advertised",
+                pool=entry.get("pool", "custom"),
+                channel=entry.get("channel", "custom"),
+                provider_id=entry.get("providerId"),
+                upstream_model=entry.get("upstreamModel"),
+                execution_transport=entry.get("executionTransport", "http-api"),
+                protocol=entry.get("protocol", "openai"),
+                preferred_roles=entry.get("roles", ()),
+            )
+
+    if include_host_native:
+        for native in cm.build_host_native_entries():
+            nid = native["id"]
+            if nid not in merged:
+                merged[nid] = ModelInfo(
+                    name=nid,
+                    context_window=native["contextWindow"],
+                    max_context_window=native["maxContextWindow"],
+                    auto_compact_token_limit=None,
+                    max_output_tokens=native["maxOutputTokens"],
+                    input_modalities=native["inputModalities"],
+                    output_modalities=native["outputModalities"],
+                    tool_mode="host_subagent",
+                    supports_tools=native["supportsTools"],
+                    reasoning_levels=native["reasoningLevels"],
+                    visibility="list",
+                    specialty="",
+                    metadata_known=True,
+                    source="host-native",
+                    availability="host-native",
+                    pool="local",
+                    channel="host-native",
+                    provider_id=None,
+                    upstream_model=native["hostSubagentModel"],
+                    execution_transport="host-subagent",
+                    protocol="host-subagent",
+                    preferred_roles=(),
+                    host_subagent_model=native["hostSubagentModel"],
+                )
+                alias_to_key[nid.casefold()] = nid
+
+    return merged, providers_by_id, alias_to_key
+
+
+def model_provider_key(model: ModelInfo, default_provider: str) -> str:
+    return model.provider_id or default_provider
+
+
+def pool_matches(
+    model: ModelInfo,
+    pool_filter: str | None,
+    *,
+    allow_host_subagent: bool = False,
+) -> bool:
+    if not allow_host_subagent and model.execution_transport == "host-subagent":
+        return False
+    norm = (pool_filter or "auto").strip().lower()
+    if norm == "auto":
+        return True
+    if norm == "custom":
+        return model.pool == "custom"
+    if norm == "local":
+        return model.pool == "local"
+    if norm == "local-gateway":
+        return model.pool == "local" and model.channel == "local-gateway"
+    if norm == "host-native":
+        return model.channel == "host-native"
+    return True
 
 
 def apply_negative_patterns(
@@ -955,8 +1126,13 @@ def select_role(
     health_state: dict[str, Any],
     avoid_models: set[str],
     max_candidates: int,
+    pool_filter: str | None = None,
+    prefer_pool: str | None = None,
+    allow_host_subagent: bool = False,
 ) -> dict[str, Any]:
     preferred = [str(item) for item in role.get("preferredModels", [])]
+    provider_health = get_provider_health(health_state, provider) or {}
+    provider_blocked = provider_health.get("state") in ("auth_error", "unauthorized")
     scored: list[
         tuple[
             int,
@@ -969,7 +1145,12 @@ def select_role(
     ] = []
     rejected: list[dict[str, Any]] = []
     for model in models.values():
-        model_health = get_model_health(health_state, provider, model.name)
+        if not pool_matches(model, pool_filter, allow_host_subagent=allow_host_subagent):
+            continue
+        p_key = model_provider_key(model, provider)
+        p_health = get_provider_health(health_state, p_key) or {}
+        p_blocked = p_health.get("state") in ("auth_error", "unauthorized")
+        model_health = p_health if p_blocked else get_model_health(health_state, p_key, model.name)
         accepted, reason, _, warnings = role_acceptance(
             role, model, model_health
         )
@@ -981,13 +1162,16 @@ def select_role(
             model,
             policy,
         )
-        preferred_rank = (
-            preferred.index(model.name)
-            if model.name in preferred
-            else len(preferred)
-        )
+        if model.name in preferred:
+            preferred_rank = preferred.index(model.name)
+        elif model.upstream_model and model.upstream_model in preferred:
+            preferred_rank = preferred.index(model.upstream_model)
+        else:
+            preferred_rank = len(preferred)
         is_preferred = preferred_rank < len(preferred)
-        is_avoided = model.name in avoid_models
+        is_avoided = (model.name in avoid_models) or bool(
+            model.upstream_model and model.upstream_model in avoid_models
+        )
         if is_preferred and not is_avoided:
             priority = 3
         elif not is_avoided:
@@ -996,6 +1180,12 @@ def select_role(
             priority = 1
         else:
             priority = 0
+        is_avoided_int = 1 if is_avoided else 0
+        pool_miss = (
+            0
+            if (not prefer_pool or model.pool == prefer_pool)
+            else 1
+        )
         scored.append(
             (
                 priority,
@@ -1004,13 +1194,18 @@ def select_role(
                 model,
                 model_health,
                 warnings,
+                is_avoided_int,
+                pool_miss,
             )
         )
     scored.sort(
         key=lambda item: (
+            item[6],
+            item[7],
             -item[0],
             item[1],
             -item[2],
+            1 if item[3].source.endswith("+mapping") else 0,
             item[3].name,
         )
     )
@@ -1021,7 +1216,7 @@ def select_role(
             degradation.append(
                 {
                     "model": name,
-                    "status": preferred_failure_reason(
+                    "status": "provider 认证阻塞" if provider_blocked else preferred_failure_reason(
                         name,
                         role,
                         models,
@@ -1039,7 +1234,7 @@ def select_role(
             "fallbackUsed": bool(preferred),
             "degradation": degradation,
             "candidates": [],
-            "warnings": ["没有通过当前硬条件与健康检查的候选模型"],
+            "warnings": ["provider 认证阻塞" if provider_blocked else "没有通过当前硬条件与健康检查的候选模型"],
             "rejectedCandidateCount": len(rejected),
         }
 
@@ -1050,6 +1245,8 @@ def select_role(
         selected,
         selected_health,
         selected_warnings,
+        _selected_avoided,
+        _selected_pool_miss,
     ) = scored[0]
     for name in preferred:
         if name == selected.name:
@@ -1077,29 +1274,44 @@ def select_role(
         model,
         model_health,
         warnings,
+        _cand_avoided,
+        _cand_pool_miss,
     ) in scored[:max_candidates]:
-        candidates.append(
-            {
-                "model": model.name,
-                "score": score,
-                "contextWindow": model.context_window,
-                "inputModalities": list(model.input_modalities or ()),
-                "toolCapability": (
-                    "supported"
-                    if model.supports_tools is True
-                    else "unsupported"
-                    if model.supports_tools is False
-                    else "unknown"
-                ),
-                "health": (
-                    model_health.get("state") if model_health else "unverified"
-                ),
-                "warnings": sorted(set(warnings)),
-            }
-        )
+        cand_row = {
+            "model": model.name,
+            "pool": model.pool,
+            "channel": model.channel,
+            "providerId": model.provider_id,
+            "upstreamModel": model.upstream_model or model.name,
+            "protocol": model.protocol,
+            "executionTransport": model.execution_transport,
+            "score": score,
+            "contextWindow": model.context_window,
+            "inputModalities": list(model.input_modalities or ()),
+            "toolCapability": (
+                "supported"
+                if model.supports_tools is True
+                else "unsupported"
+                if model.supports_tools is False
+                else "unknown"
+            ),
+            "health": (
+                model_health.get("state") if model_health else "unverified"
+            ),
+            "warnings": sorted(set(warnings)),
+        }
+        if model.host_subagent_model:
+            cand_row["hostSubagentModel"] = model.host_subagent_model
+        candidates.append(cand_row)
 
     selected_pair = {
         "model": selected.name,
+        "pool": selected.pool,
+        "channel": selected.channel,
+        "providerId": selected.provider_id,
+        "upstreamModel": selected.upstream_model or selected.name,
+        "protocol": selected.protocol,
+        "executionTransport": selected.execution_transport,
         "reasoningEffort": choose_reasoning(str(role["id"]), selected),
         "contextWindow": selected.context_window,
         "maxContextWindow": selected.max_context_window,
@@ -1118,10 +1330,15 @@ def select_role(
         "health": selected_health.get("state") if selected_health else "unverified",
         "score": selected_score,
     }
-    fallback_used = bool(preferred) and selected.name != preferred[0]
+    if selected.host_subagent_model:
+        selected_pair["hostSubagentModel"] = selected.host_subagent_model
+    fallback_used = bool(preferred) and selected.name != preferred[0] and (selected.upstream_model or selected.name) != preferred[0]
     reason_parts = ["通过文本/工具/上下文硬条件"]
-    if preferred and selected.name in preferred:
-        reason_parts.append(f"角色偏好第 {preferred.index(selected.name) + 1} 位")
+    if pool_filter and pool_filter != "auto":
+        reason_parts.append(f"按池筛选={pool_filter}")
+    if preferred and (selected.name in preferred or (selected.upstream_model and selected.upstream_model in preferred)):
+        matched_pref = selected.name if selected.name in preferred else selected.upstream_model
+        reason_parts.append(f"角色偏好第 {preferred.index(matched_pref) + 1} 位")
     elif selected.name in avoid_models:
         reason_parts.append("所有未避让候选均不满足硬条件")
     if fallback_used:
@@ -1152,6 +1369,10 @@ def route_roles(
     requested_roles: list[str] | None = None,
     avoid_models: set[str] | None = None,
     max_candidates: int = 4,
+    split_policy: dict[str, Any] | None = None,
+    pool_override: str | None = None,
+    prefer_pool: str | None = None,
+    allow_host_subagent: bool = False,
 ) -> dict[str, dict[str, Any]]:
     role_map = {str(role["id"]): role for role in policy["roles"]}
     if requested_roles:
@@ -1164,13 +1385,89 @@ def route_roles(
 
     result: dict[str, dict[str, Any]] = {}
     shared_avoid = set(avoid_models or ())
+    role_pools = (split_policy or {}).get("rolePools") or {}
+    default_pool = (split_policy or {}).get("defaultPool") or "auto"
+    has_custom_pool = any(
+        pool_matches(m, "custom", allow_host_subagent=allow_host_subagent)
+        for m in models.values()
+    )
+    has_local_pool = any(
+        pool_matches(m, "local", allow_host_subagent=allow_host_subagent)
+        for m in models.values()
+    )
+    auto_pool_counts = {"local": 0, "custom": 0}
+    implementer_pool: str | None = None
     for role_id in selected_roles:
         avoid = set(shared_avoid)
         if role_id == "coding_reviewer":
             implementer = result.get("coding_implementer")
             if implementer and implementer.get("selected"):
                 avoid.add(str(implementer["selected"]["model"]))
-        result[role_id] = select_role(
+                up_model = implementer["selected"].get("upstreamModel")
+                if isinstance(up_model, str) and up_model:
+                    avoid.add(up_model)
+        raw_pool = str(
+            pool_override or role_pools.get(role_id) or default_pool or "auto"
+        ).strip().lower()
+        fallback_note: str | None = None
+        role_prefer_pool = prefer_pool
+        if not has_custom_pool:
+            if raw_pool == "custom":
+                effective_pool = "local"
+                fallback_note = "路由中未配置可用自定义 API，已默认分配本地模型"
+            elif raw_pool == "auto":
+                effective_pool = "local"
+            else:
+                effective_pool = raw_pool
+            role_prefer_pool = None
+        elif not has_local_pool:
+            if raw_pool in {"local", "local-gateway", "host-native"}:
+                effective_pool = raw_pool
+            else:
+                effective_pool = "custom"
+            role_prefer_pool = None
+        elif raw_pool != "auto":
+            effective_pool = raw_pool
+            role_prefer_pool = None
+        else:
+            effective_pool = "auto"
+            if role_prefer_pool is None:
+                custom_ok = (
+                    select_role(
+                        role_map[role_id],
+                        policy,
+                        models,
+                        provider=provider,
+                        health_state=health_state,
+                        avoid_models=avoid,
+                        max_candidates=1,
+                        pool_filter="custom",
+                        allow_host_subagent=allow_host_subagent,
+                    ).get("selected")
+                    is not None
+                )
+                local_ok = (
+                    select_role(
+                        role_map[role_id],
+                        policy,
+                        models,
+                        provider=provider,
+                        health_state=health_state,
+                        avoid_models=avoid,
+                        max_candidates=1,
+                        pool_filter="local",
+                        allow_host_subagent=allow_host_subagent,
+                    ).get("selected")
+                    is not None
+                )
+                if custom_ok and local_ok:
+                    if role_id == "coding_reviewer" and implementer_pool in {"custom", "local"}:
+                        role_prefer_pool = "local" if implementer_pool == "custom" else "custom"
+                    elif auto_pool_counts["custom"] < auto_pool_counts["local"]:
+                        role_prefer_pool = "custom"
+                    elif auto_pool_counts["local"] < auto_pool_counts["custom"]:
+                        role_prefer_pool = "local"
+        role_result = select_role(
             role_map[role_id],
             policy,
             models,
@@ -1178,13 +1475,28 @@ def route_roles(
             health_state=health_state,
             avoid_models=avoid,
             max_candidates=max_candidates,
+            pool_filter=effective_pool,
+            prefer_pool=role_prefer_pool,
+            allow_host_subagent=allow_host_subagent,
         )
+        if fallback_note:
+            role_result["warnings"] = list(role_result.get("warnings") or []) + [fallback_note]
+        sel = role_result.get("selected")
+        if sel:
+            sel_pool = "custom" if sel.get("pool") == "custom" else "local"
+            if role_id == "coding_implementer":
+                implementer_pool = sel_pool
+            if raw_pool == "auto":
+                auto_pool_counts[sel_pool] += 1
+        result[role_id] = role_result
     return result
 
 
 def unique_probe_candidates(
     roles: dict[str, dict[str, Any]], limit: int
 ) -> list[str]:
+    if limit <= 0:
+        return []
     result: list[str] = []
     seen: set[str] = set()
     for role in roles.values():
@@ -1204,14 +1516,22 @@ def unique_probe_candidates(
 
 def probe_model(
     settings: ApiSettings, model: str, timeout: float, max_output_tokens: int
-) -> None:
+) -> str | None:
     payload = {
         "model": model,
         "input": "Reply with OK.",
         "max_output_tokens": max_output_tokens,
         "store": False,
     }
-    request_json(settings, "responses", payload=payload, timeout=timeout)
+    activity = hub_observer.activity(
+        source="api", agent_id=f"probe:{model}", model=model, role="health_probe"
+    ) if hub_observer else nullcontext()
+    with activity as lease:
+        response = request_json(settings, "responses", payload=payload, timeout=timeout)
+        _, issue = completed_response_text(response)
+        if issue and lease is not None:
+            hub_observer.set_outcome(lease, "invalid_response")
+        return issue
 
 
 def probe_candidates(
@@ -1241,7 +1561,7 @@ def probe_candidates(
         if existing and existing.get("state") in BLOCKING_HEALTH_STATES:
             continue
         try:
-            probe_model(
+            issue = probe_model(
                 settings,
                 name,
                 probe_timeout,
@@ -1266,6 +1586,15 @@ def probe_candidates(
                 provider_auth_failed = True
                 break
         else:
+            if issue:
+                entry = health_record_for_http(200, reason=f"health probe: {issue}")
+                if issue == "max_output_tokens":
+                    # A deliberately small probe budget can be spent entirely on reasoning.
+                    entry["state"] = "unknown"
+                else:
+                    set_model_health(health_state, settings.provider, name, entry)
+                records.append({"model": name, **entry})
+                continue
             recorded = utc_now()
             ttl = int(policy.get("defaults", {}).get("cacheTtlSeconds") or 900)
             healthy = {
@@ -1577,8 +1906,9 @@ def build_execution_request(
         )
 
     reasoning_effort = choose_reasoning(role_id, model)
+    target_model_name = model.upstream_model or model.name
     payload: dict[str, Any] = {
-        "model": model.name,
+        "model": target_model_name,
         "input": prompt,
         "store": False,
     }
@@ -1587,8 +1917,12 @@ def build_execution_request(
     if reasoning_effort:
         payload["reasoning"] = {"effort": reasoning_effort}
     details = {
-        "provider": None,
+        "provider": model.provider_id,
         "model": model.name,
+        "upstreamModel": target_model_name,
+        "pool": model.pool,
+        "channel": model.channel,
+        "protocol": model.protocol,
         "contextWindow": model.context_window,
         "maxOutputTokens": max_output_tokens,
         "reasoningEffort": reasoning_effort,
@@ -1634,29 +1968,44 @@ def extract_response_usage(payload: Any) -> dict[str, Any]:
     return normalized
 
 
-def extract_response_text(payload: Any) -> str | None:
+def completed_response_text(payload: Any) -> tuple[str | None, str | None]:
+    """Only assistant text from a completed synchronous Responses call is usable."""
     if not isinstance(payload, dict):
-        return None
+        return None, "empty_output"
+    if payload.get("error") is not None:
+        return None, "response_error"
+    status = payload.get("status", "completed")
+    if status != "completed":
+        details = payload.get("incomplete_details")
+        if status == "incomplete" and isinstance(details, dict) and details.get("reason") == "max_output_tokens":
+            return None, "max_output_tokens"
+        if status in ("incomplete", "failed", "cancelled", "queued", "in_progress"):
+            return None, status
+        return None, "invalid_status"
     direct = payload.get("output_text")
-    if isinstance(direct, str) and direct.strip():
-        return direct.strip()
     output = payload.get("output")
-    if not isinstance(output, list):
-        return None
     chunks: list[str] = []
-    for item in output:
-        if not isinstance(item, dict):
+    for item in output if isinstance(output, list) else ():
+        if not isinstance(item, dict) or item.get("type", "message") != "message":
             continue
+        if item.get("role", "assistant") != "assistant":
+            continue
+        if item.get("status", "completed") != "completed":
+            return None, "incomplete_message"
         content = item.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if not isinstance(part, dict):
+            if not isinstance(part, dict) or part.get("type", "output_text") != "output_text":
                 continue
             text = part.get("text")
             if isinstance(text, str) and text.strip():
                 chunks.append(text.strip())
-    return "\n\n".join(chunks) if chunks else None
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip(), None
+    if chunks:
+        return "\n\n".join(chunks), None
+    return None, "empty_output"
 
 
 def select_execution_role(
@@ -1667,6 +2016,9 @@ def select_execution_role(
     health_state: dict[str, Any],
     role_id: str,
     max_candidates: int,
+    avoid_models: set[str] | None = None,
+    pool_filter: str | None = None,
+    prefer_pool: str | None = None,
 ) -> dict[str, Any]:
     if not models:
         return {
@@ -1682,6 +2034,10 @@ def select_execution_role(
         health_state=health_state,
         requested_roles=[role_id],
         max_candidates=max_candidates,
+        avoid_models=avoid_models,
+        pool_override=pool_filter,
+        prefer_pool=prefer_pool,
+        allow_host_subagent=False,
     )
     return roles[role_id]
 
@@ -1748,7 +2104,7 @@ def muse_fallback(
     elif isinstance(response, str):
         text = response.strip() or None
     else:
-        text = extract_response_text(response)
+        text, _ = completed_response_text(response)
     if not text:
         return None, "Muse 文本委派未返回可审查文本"
     return {
@@ -1866,6 +2222,7 @@ class StdioMcpClient:
         *,
         cwd: Path,
         timeout: float,
+        env: dict[str, str] | None = None,
     ) -> None:
         self.deadline = time.monotonic() + timeout + 5
         self.messages: queue.Queue[str | None] = queue.Queue()
@@ -1875,6 +2232,7 @@ class StdioMcpClient:
             self.process = subprocess.Popen(
                 command,
                 cwd=cwd,
+                env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -2001,23 +2359,32 @@ class StdioMcpClient:
 
 
 def make_muse_mcp_delegate(
-    script: Path,
+    script: Path | None,
     project: Path,
     *,
     timeout: float,
 ) -> Callable[..., str]:
     """Create a one-shot text delegate through a staged MCP stdio session."""
-    script_path = script.expanduser().resolve(strict=True)
     project = project.expanduser().resolve(strict=True)
-    if not script_path.is_file():
-        raise RouterError(f"Muse MCP 服务不是普通文件: {script_path}")
     if not project.is_dir():
         raise RouterError(f"Muse 委派项目目录不存在: {project}")
     if timeout <= 0 or timeout > 600:
         raise RouterError("Muse MCP 委派超时必须在 0 到 600 秒之间")
-    command = mcp_server_command(script_path)
+    browser_route = script is None
+    if script is None:
+        from muse_browser import bridge_command, configured_bridge
+        configured_script, node, _ = configured_bridge()
+        command = bridge_command(configured_script, node)
+        if command is None:
+            raise RouterError("Muse 浏览器安全桥未就绪，请恢复仓库中的桥依赖或检查本机配置。")
+    else:
+        script_path = script.expanduser().resolve(strict=True)
+        if not script_path.is_file():
+            raise RouterError(f"Muse MCP 服务不是普通文件: {script_path}")
+        command = mcp_server_command(script_path)
+        browser_route = script_path.name.casefold() == "workbuddy-muse-safe.mjs"
     browser_tools = ("muse_new_chat_text", "muse_chat")
-    tool_priority = (*browser_tools, "muse_delegate_text")
+    tool_priority = ("muse_new_chat_text",) if browser_route else (*browser_tools, "muse_delegate_text")
 
     def mcp_id(value: str, prefix: str) -> str:
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
@@ -2104,10 +2471,15 @@ def make_muse_mcp_delegate(
         scoped_task = mcp_id(task_id, "muse-task")
         client: StdioMcpClient | None = None
         try:
+            options = {}
+            if browser_route:
+                from muse_browser import routed_environment
+                options["env"] = routed_environment()
             client = StdioMcpClient(
                 command,
                 cwd=project,
                 timeout=timeout,
+                **options,
             )
             client.send(
                 {
@@ -2212,6 +2584,34 @@ def make_muse_mcp_delegate(
     return delegate
 
 
+def _resolve_requested_model_name(
+    requested: str,
+    models: dict[str, ModelInfo],
+    *,
+    alias_to_key: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve a user-requested model id or alias against the live catalog."""
+    if requested in models:
+        return requested
+    if alias_to_key:
+        mapped = alias_to_key.get(requested.casefold())
+        if mapped and mapped in models:
+            return mapped
+    for name in models:
+        if name.casefold() == requested.casefold():
+            return name
+    return None
+
+
+def _role_definition(
+    policy: dict[str, Any], role_id: str
+) -> dict[str, Any] | None:
+    for role in policy.get("roles", []):
+        if str(role.get("id")) == role_id:
+            return role
+    return None
+
+
 def execute_models(
     policy: dict[str, Any],
     settings: ApiSettings,
@@ -2232,6 +2632,14 @@ def execute_models(
     approved_for_muse: bool = False,
     muse_delegate: Callable[..., Any] | None = None,
     modified_files: list[str] | None = None,
+    member_id: str | None = None,
+    requested_model: str | None = None,
+    avoid_models: set[str] | None = None,
+    pool: str | None = None,
+    prefer_pool: str | None = None,
+    custom_providers: dict[str, dict[str, Any]] | None = None,
+    alias_to_key: dict[str, str] | None = None,
+    strict_requested: bool = False,
 ) -> dict[str, Any]:
     if max_attempts < 1:
         raise RouterError("--max-attempts 必须大于等于 1")
@@ -2286,10 +2694,11 @@ def execute_models(
         }
 
     provider_health = get_provider_health(health_state, settings.provider)
+    has_other_providers = bool(custom_providers)
     if provider_health and provider_health.get("state") in {
         "auth_error",
         "unauthorized",
-    }:
+    } and not has_other_providers:
         return execution_failure_document(
             task_id=task_id,
             role_id=role_id,
@@ -2301,7 +2710,45 @@ def execute_models(
             message="API provider 认证处于阻塞状态；切换模型不能修复认证",
         )
 
+    requested_name: str | None = None
+    fallback_reason: str | None = None
+    if requested_model:
+        resolved = _resolve_requested_model_name(requested_model, models, alias_to_key=alias_to_key)
+        role_definition = _role_definition(policy, role_id)
+        if resolved is not None and role_definition is not None:
+            resolved_model = models[resolved]
+            if resolved_model.execution_transport == "host-subagent":
+                fallback_reason = "指定模型为宿主原生档位，需由宿主子代理执行"
+                warnings.append(
+                    f"指定模型 {requested_model} 属于宿主原生子代理，已降级为自动 HTTP 候选（指定·降级）"
+                )
+            else:
+                p_key = model_provider_key(resolved_model, settings.provider)
+                p_health = get_provider_health(health_state, p_key) or {}
+                p_blocked = p_health.get("state") in ("auth_error", "unauthorized")
+                health = p_health if p_blocked else get_model_health(health_state, p_key, resolved)
+                accepted, reason, _, _ = role_acceptance(
+                    role_definition, resolved_model, health
+                )
+                if accepted:
+                    requested_name = resolved
+                else:
+                    fallback_reason = reason
+                    warnings.append(
+                        f"指定模型 {requested_model} 不满足角色硬条件"
+                        f"（{reason}）；已降级为自动候选选择（指定·降级）"
+                    )
+        elif resolved is None:
+            fallback_reason = "指定模型不在当前实时目录中"
+            warnings.append(
+                f"指定模型 {requested_model} 不在当前候选集合中；"
+                "已降级为自动候选选择（指定·降级）"
+            )
+
     request_count = 0
+    models = models.copy()  # Request-specific output limits must not remove shared candidates.
+    specified_pending = requested_name is not None
+    pending_retry: tuple[ModelInfo, str, str] | None = None
     while request_count < max_attempts:
         eligible_models = models
         if context_floor is not None:
@@ -2311,72 +2758,158 @@ def execute_models(
                 if model.context_window is not None
                 and model.context_window > context_floor
             }
-        role_result = select_execution_role(
-            policy,
-            eligible_models,
-            provider=settings.provider,
-            health_state=health_state,
-            role_id=role_id,
-            max_candidates=max_attempts,
-        )
-        selected = role_result.get("selected")
-        if not selected:
-            if context_floor is not None:
-                checkpoint = checkpoint or save_failover_checkpoint(
-                    checkpoint_path,
-                    project=project,
-                    task_id=task_id,
-                    role_id=role_id,
-                    prompt=prompt,
-                    source_model=last_model,
-                    target_model=None,
-                    provider=settings.provider,
-                    reason=(
-                        f"上下文超限后没有窗口严格大于 {context_floor} 的候选；"
-                        "需要人工拆分任务或启用更大窗口模型"
-                    ),
-                    modified_files=modified_files,
-                )
+
+        route_source = "automatic"
+        selection_label = "自动"
+        selected = None
+        model = None
+        if pending_retry is not None:
+            model, route_source, selection_label = pending_retry
+            pending_retry = None
+        elif specified_pending:
+            specified_pending = False
+            candidate = eligible_models.get(requested_name)
+            if candidate is not None:
+                selected = {"model": requested_name}
+                model = candidate
+                route_source = "user-specified"
+                selection_label = "指定"
+            else:
+                fallback_reason = "指定模型的上下文窗口不足以恢复此次请求"
+                warnings.append(fallback_reason)
+
+        if model is None:
+            if requested_model and strict_requested:
                 return execution_failure_document(
                     task_id=task_id,
                     role_id=role_id,
-                    status="session_rebuild",
+                    status="model_unavailable",
                     attempts=attempts,
-                    warnings=warnings
-                    + list(role_result.get("warnings") or []),
+                    warnings=warnings,
                     checkpoint=checkpoint,
-                    session_action="rebuildSession",
-                    message=(
-                        "上下文超限且没有严格更大窗口的候选；"
-                        "已保存检查点，请重建会话或人工拆分任务"
-                    ),
+                    session_action="substituteSeat",
+                    message=fallback_reason or f"指定模型 {requested_model} 当前不可用或处于冷却中",
                 )
-            break
+            role_result = select_execution_role(
+                policy,
+                eligible_models,
+                provider=settings.provider,
+                health_state=health_state,
+                role_id=role_id,
+                max_candidates=max_attempts,
+                avoid_models=avoid_models,
+                pool_filter=pool,
+                prefer_pool=prefer_pool,
+            )
+            selected = role_result.get("selected")
+            if not selected:
+                if context_floor is not None:
+                    checkpoint = checkpoint or save_failover_checkpoint(
+                        checkpoint_path,
+                        project=project,
+                        task_id=task_id,
+                        role_id=role_id,
+                        prompt=prompt,
+                        source_model=last_model,
+                        target_model=None,
+                        provider=settings.provider,
+                        reason=(
+                            f"上下文超限后没有窗口严格大于 {context_floor} 的候选；"
+                            "需要人工拆分任务或启用更大窗口模型"
+                        ),
+                        modified_files=modified_files,
+                    )
+                    return execution_failure_document(
+                        task_id=task_id,
+                        role_id=role_id,
+                        status="session_rebuild",
+                        attempts=attempts,
+                        warnings=warnings
+                        + list(role_result.get("warnings") or []),
+                        checkpoint=checkpoint,
+                        session_action="rebuildSession",
+                        message=(
+                            "上下文超限且没有严格更大窗口的候选；"
+                            "已保存检查点，请重建会话或人工拆分任务"
+                        ),
+                    )
+                break
+            model = eligible_models.get(str(selected["model"]))
+            if model is None:
+                warnings.append("路由返回了不在候选集合中的模型，已停止")
+                break
+            if requested_model:
+                route_source = "fallback"
+                selection_label = "指定·降级"
 
-        model = eligible_models.get(str(selected["model"]))
-        if model is None:
-            warnings.append("路由返回了不在候选集合中的模型，已停止")
-            break
         payload, model_warning, details = build_execution_request(
             model,
             prompt,
             role_id=role_id,
             max_output_tokens_cap=max_output_tokens_cap,
         )
-        details["provider"] = settings.provider
+        active_provider = model_provider_key(model, settings.provider)
+        custom_provider = (custom_providers or {}).get(model.provider_id or "")
+        details["provider"] = active_provider
+        details["requestedModel"] = requested_model
+        details["actualModel"] = model.upstream_model or model.name
+        details["routeSource"] = route_source
+        details["selectionLabel"] = selection_label
+        if route_source == "fallback" and fallback_reason:
+            details["fallbackReason"] = fallback_reason
         if model_warning:
             warnings.append(model_warning)
+        if custom_provider is None and model.protocol == "openai-responses":
+            validate_execution_payload(payload)
+
+        activity = nullcontext()
+        if hub_observer:
+            fields = {
+                "agent_id": member_id or task_id, "model": model.name,
+                "project": project, "task_id": task_id,
+            }
+            if last_model is not None and last_model.name != model.name:
+                hub_observer.record_event("api", "model_switch", **fields)
+            activity = hub_observer.activity(
+                source="api", role=role_id, **fields,
+                requestedModel=requested_model, actualModel=details["actualModel"],
+                routeSource=route_source, selectionLabel=selection_label,
+            )
         last_model = model
-        validate_execution_payload(payload)
 
         attempt_started = time.monotonic()
+        custom_usage: dict[str, Any] | None = None
+        response: Any = None
         try:
-            response = request_json(
-                settings,
-                "responses",
-                payload=payload,
-                timeout=timeout,
-            )
+            with activity as lease:
+                if custom_provider is not None or model.protocol != "openai-responses":
+                    if custom_provider is None:
+                        raise RouterError(f"找不到自定义模型 {model.name} 对应的供应商配置")
+                    text, issue, response_model, custom_usage = load_custom_models_support().execute_custom_provider_call(
+                        custom_provider,
+                        upstream_model=model.upstream_model or model.name,
+                        prompt=prompt,
+                        max_output_tokens=payload.get("max_output_tokens"),
+                        reasoning_effort=(payload.get("reasoning") or {}).get("effort"),
+                        timeout=timeout,
+                        router_module=sys.modules[__name__],
+                    )
+                else:
+                    response = request_json(
+                        settings,
+                        "responses",
+                        payload=payload,
+                        timeout=timeout,
+                    )
+                    response_model = response.get("model") if isinstance(response, dict) else None
+                    text, issue = completed_response_text(response)
+                if isinstance(response_model, str) and len(response_model) <= 200:
+                    details["responseModel"] = redact_text(response_model)
+                    details["actualModel"] = redact_text(response_model)
+                    if lease is not None:
+                        hub_observer.update_route(lease, actualModel=details["actualModel"])
+                if issue and lease is not None:
+                    hub_observer.set_outcome(lease, "invalid_response")
         except ApiRequestError as exc:
             request_count += 1
             last_error = str(exc)
@@ -2398,35 +2931,87 @@ def execute_models(
                     exc.status,
                     reason="API provider authentication failed",
                 )
-                set_provider_health(health_state, settings.provider, entry)
+                set_provider_health(health_state, active_provider, entry)
                 set_model_health(
-                    health_state, settings.provider, model.name, entry
+                    health_state, active_provider, model.name, entry
                 )
                 if health_state_path:
                     save_health_state(health_state_path, health_state)
-                return execution_failure_document(
-                    task_id=task_id,
+                if not custom_providers:
+                    return execution_failure_document(
+                        task_id=task_id,
+                        role_id=role_id,
+                        status="blocked",
+                        attempts=attempts,
+                        warnings=warnings,
+                        checkpoint=checkpoint,
+                        session_action="fixProviderAuth",
+                        message=(
+                            "HTTP 401：provider 认证失败。已停止重试和换模，"
+                            "请先更新 API 凭据"
+                        ),
+                    )
+                warnings.append(f"provider {active_provider} 返回 HTTP 401，已停止向该 provider 发送后续请求")
+                # Check if any unblocked candidates remain on other providers
+                next_check = select_execution_role(
+                    policy,
+                    {name: cand for name, cand in eligible_models.items() if model_provider_key(cand, settings.provider) != active_provider},
+                    provider=settings.provider,
+                    health_state=health_state,
                     role_id=role_id,
-                    status="blocked",
-                    attempts=attempts,
-                    warnings=warnings,
-                    checkpoint=checkpoint,
-                    session_action="fixProviderAuth",
-                    message=(
-                        "HTTP 401：provider 认证失败。已停止重试和换模，"
-                        "请先更新 API 凭据"
-                    ),
-                )
-
-            if exc.network_timeout and timeout_retries.get(model.name, 0) < 1:
-                timeout_retries[model.name] = (
-                    timeout_retries.get(model.name, 0) + 1
-                )
-                attempt["outcome"] = "timeout_retry"
-                warnings.append(
-                    f"{model.name} 首次超时；仅对同一模型重试一次"
-                )
+                    max_candidates=max_attempts,
+                    avoid_models=avoid_models,
+                    pool_filter=pool,
+                ).get("selected")
+                if not next_check or request_count >= max_attempts:
+                    return execution_failure_document(
+                        task_id=task_id,
+                        role_id=role_id,
+                        status="blocked",
+                        attempts=attempts,
+                        warnings=warnings,
+                        checkpoint=checkpoint,
+                        session_action="fixProviderAuth",
+                        message=(
+                            "HTTP 401：provider 认证失败。已停止重试和换模，"
+                            "请先更新 API 凭据"
+                        ),
+                    )
                 continue
+
+            remaining_requests = max_attempts - request_count
+            if (exc.network_timeout and remaining_requests > 0
+                    and not timeout_retries.get(model.name)):
+                alternative = None
+                if remaining_requests == 1:
+                    alternative = select_execution_role(
+                        policy,
+                        {name: candidate for name, candidate in eligible_models.items() if name != model.name},
+                        provider=settings.provider,
+                        health_state=health_state,
+                        role_id=role_id,
+                        max_candidates=1,
+                        avoid_models=avoid_models,
+                        pool_filter=pool,
+                    ).get("selected")
+                if alternative is None:
+                    timeout_retries[model.name] = 1
+                    attempt["outcome"] = "timeout_retry"
+                    warnings.append(f"{model.name} 首次超时；仅对同一模型重试一次")
+                    pending_retry = model, route_source, selection_label
+                    continue
+                warnings.append(f"{model.name} 首次超时；保留最后一次请求用于合格候选")
+
+            if route_source == "user-specified":
+                if exc.context_exceeded:
+                    fallback_reason = "指定模型的上下文超限"
+                elif exc.network_timeout:
+                    fallback_reason = ("指定模型连续响应超时" if timeout_retries.get(model.name)
+                                       else "指定模型响应超时")
+                elif exc.status is not None:
+                    fallback_reason = f"指定模型请求失败（HTTP {exc.status}）"
+                else:
+                    fallback_reason = "指定模型请求失败"
 
             if exc.context_exceeded:
                 entry = health_record_for_http(
@@ -2434,7 +3019,7 @@ def execute_models(
                     reason="context window exceeded",
                 )
                 set_model_health(
-                    health_state, settings.provider, model.name, entry
+                    health_state, active_provider, model.name, entry
                 )
                 if health_state_path:
                     save_health_state(health_state_path, health_state)
@@ -2450,12 +3035,14 @@ def execute_models(
                     reason=last_error,
                 )
                 set_model_health(
-                    health_state, settings.provider, model.name, entry
+                    health_state, active_provider, model.name, entry
                 )
                 if health_state_path:
                     save_health_state(health_state_path, health_state)
 
             if request_count >= max_attempts:
+                break
+            if strict_requested and requested_model:
                 break
             next_result = select_execution_role(
                 policy,
@@ -2472,6 +3059,8 @@ def execute_models(
                 health_state=health_state,
                 role_id=role_id,
                 max_candidates=max_attempts,
+                avoid_models=avoid_models,
+                pool_filter=pool,
             )
             next_selected = next_result.get("selected")
             target_model = (
@@ -2488,7 +3077,7 @@ def execute_models(
                     prompt=prompt,
                     source_model=model,
                     target_model=target_model,
-                    provider=settings.provider,
+                    provider=active_provider,
                     reason=last_error,
                     modified_files=modified_files,
                 )
@@ -2505,7 +3094,7 @@ def execute_models(
                     prompt=prompt,
                     source_model=model,
                     target_model=None,
-                    provider=settings.provider,
+                    provider=active_provider,
                     reason=(
                         f"上下文超限且没有窗口严格大于 "
                         f"{context_floor or model.context_window} 的候选"
@@ -2519,37 +3108,34 @@ def execute_models(
         details = {
             **details, "role": role_id,
             "durationMs": round((time.monotonic() - attempt_started) * 1000),
-            "usage": extract_response_usage(response),
+            "usage": custom_usage if custom_usage is not None else extract_response_usage(response),
         }
-        response_model = response.get("model") if isinstance(response, dict) else None
-        if isinstance(response_model, str) and len(response_model) <= 200:
-            details["responseModel"] = redact_text(response_model)
         request_count += 1
-        text = extract_response_text(response)
-        if not text:
-            attempts.append({**details, "outcome": "invalid_response"})
-            last_error = (
-                "Responses API 未返回 output_text 或 "
-                "output[].content[].text"
-            )
-            set_model_health(
-                health_state,
-                settings.provider,
-                model.name,
-                health_record_for_http(
-                    400, reason="execution response had no text"
-                ),
-            )
-            if health_state_path:
-                save_health_state(health_state_path, health_state)
+        if issue:
+            attempts.append({**details, "outcome": "invalid_response", "responseIssue": issue})
+            last_error = ("返回空响应" if issue == "empty_output" else f"未返回完整文本（{issue}）")
+            if route_source == "user-specified":
+                fallback_reason = f"指定模型{last_error}"
+            if issue == "max_output_tokens":
+                models.pop(model.name)
+            else:
+                set_model_health(
+                    health_state, active_provider, model.name,
+                    health_record_for_http(200, reason=f"execution response: {issue}"),
+                )
+                if health_state_path:
+                    save_health_state(health_state_path, health_state)
             if request_count < max_attempts:
                 next_result = select_execution_role(
                     policy,
-                    models,
+                    {name: candidate for name, candidate in eligible_models.items() if name != model.name},
                     provider=settings.provider,
                     health_state=health_state,
                     role_id=role_id,
                     max_candidates=max_attempts,
+                    avoid_models=avoid_models,
+                    pool_filter=pool,
+                    prefer_pool=prefer_pool,
                 )
                 next_selected = next_result.get("selected")
                 target_model = (
@@ -2567,12 +3153,12 @@ def execute_models(
                         prompt=prompt,
                         source_model=model,
                         target_model=target_model,
-                        provider=settings.provider,
+                        provider=active_provider,
                         reason=last_error,
                         modified_files=modified_files,
                     )
                     warnings.append(
-                        f"{model.name} 返回空结果，已保存检查点并准备切换到 "
+                        f"{model.name} {last_error}，已保存检查点并准备切换到 "
                         f"{target_model.name}"
                     )
             continue
@@ -2584,7 +3170,7 @@ def execute_models(
         recorded = utc_now()
         set_model_health(
             health_state,
-            settings.provider,
+            active_provider,
             model.name,
             {
                 "state": "healthy",
@@ -2765,6 +3351,11 @@ def execute_main(argv: list[str]) -> int:
         type=Path,
         help="通过标准 stdio MCP 调用的 Muse 文本委派服务入口",
     )
+    muse_transport.add_argument(
+        "--muse-browser",
+        action="store_true",
+        help="通过已配置的 Muse 浏览器安全桥与控制台保存的调试端口委派",
+    )
     parser.add_argument(
         "--muse-timeout",
         type=float,
@@ -2780,6 +3371,9 @@ def execute_main(argv: list[str]) -> int:
         default=[],
         help="检查点需要计算 SHA-256 的项目相对路径，可重复",
     )
+    parser.add_argument("--custom-models", type=Path, help="自定义模型与分流策略 JSON 路径")
+    parser.add_argument("--no-custom-models", action="store_true", help="忽略本地 custom-models.json")
+    parser.add_argument("--pool", choices=("auto", "custom", "local", "local-gateway"), help="指定模型池")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
@@ -2809,7 +3403,7 @@ def execute_main(argv: list[str]) -> int:
                 project,
                 timeout=args.muse_timeout,
             )
-        elif args.muse_mcp_script:
+        elif args.muse_mcp_script or args.muse_browser:
             muse_delegate = make_muse_mcp_delegate(
                 args.muse_mcp_script,
                 project,
@@ -2829,18 +3423,42 @@ def execute_main(argv: list[str]) -> int:
     )
     policy = load_policy(args.policy)
     catalog_path = args.catalog or find_default_catalog()
-    local_models = load_catalog(catalog_path)
-    settings = load_api_settings(
-        args.config or find_default_config(),
-        base_url_override=args.base_url,
-        token_env=args.token_env,
+    custom_auto = (args.config is None and args.catalog is None) or bool(os.environ.get("CODING_HUB_STATE_DIR"))
+    custom_store, _ = load_custom_store_for_cli(
+        args.custom_models,
+        disabled=args.no_custom_models,
+        auto_enabled=custom_auto,
     )
+    has_custom_providers = bool(
+        [p for p in custom_store.get("providers", []) if p.get("enabled", True)]
+        or [m for m in custom_store.get("customModels", []) if m.get("enabled", True)]
+    )
+    try:
+        local_models = load_catalog(catalog_path)
+    except RouterError:
+        if not has_custom_providers:
+            raise
+        local_models = {}
+    try:
+        settings = load_api_settings(
+            args.config or find_default_config(),
+            base_url_override=args.base_url,
+            token_env=args.token_env,
+        )
+    except RouterError:
+        if not has_custom_providers:
+            raise
+        settings = ApiSettings(
+            provider="custom-only",
+            base_url="http://127.0.0.1:1/v1",
+            wire_api="responses",
+        )
     health_state = load_health_state(args.health_state)
     provider_health = get_provider_health(health_state, settings.provider)
     if provider_health and provider_health.get("state") in {
         "auth_error",
         "unauthorized",
-    }:
+    } and not has_custom_providers:
         result = execution_failure_document(
             task_id=args.task_id,
             role_id=args.role,
@@ -2852,42 +3470,56 @@ def execute_main(argv: list[str]) -> int:
             message="API provider 认证处于阻塞状态；切换模型不能修复认证",
         )
     else:
-        try:
-            live_models = fetch_live_models(settings, args.models_timeout)
-        except ApiRequestError as exc:
-            if exc.status == 401:
-                entry = health_record_for_http(
-                    exc.status,
-                    reason="实时模型目录认证失败",
-                )
-                set_provider_health(
-                    health_state, settings.provider, entry
-                )
-                if args.health_state:
-                    save_health_state(args.health_state, health_state)
-                result = execution_failure_document(
-                    task_id=args.task_id,
-                    role_id=args.role,
-                    status="blocked",
-                    attempts=[],
-                    warnings=[],
-                    checkpoint=None,
-                    session_action="fixProviderAuth",
-                    message="实时模型目录返回 HTTP 401；请先修复认证",
-                )
-            else:
-                result = execution_failure_document(
-                    task_id=args.task_id,
-                    role_id=args.role,
-                    status="failed",
-                    attempts=[],
-                    warnings=[],
-                    checkpoint=None,
-                    session_action="manualTakeover",
-                    message=f"读取实时模型目录失败：{exc}",
-                )
+        live_models: dict[str, ModelInfo] | None = None
+        live_error_result: dict[str, Any] | None = None
+        if settings.provider != "custom-only":
+            try:
+                live_models = fetch_live_models(settings, args.models_timeout)
+            except ApiRequestError as exc:
+                if not has_custom_providers:
+                    if exc.status == 401:
+                        entry = health_record_for_http(
+                            exc.status,
+                            reason="实时模型目录认证失败",
+                        )
+                        set_provider_health(
+                            health_state, settings.provider, entry
+                        )
+                        if args.health_state:
+                            save_health_state(args.health_state, health_state)
+                        live_error_result = execution_failure_document(
+                            task_id=args.task_id,
+                            role_id=args.role,
+                            status="blocked",
+                            attempts=[],
+                            warnings=[],
+                            checkpoint=None,
+                            session_action="fixProviderAuth",
+                            message="实时模型目录返回 HTTP 401；请先修复认证",
+                        )
+                    else:
+                        live_error_result = execution_failure_document(
+                            task_id=args.task_id,
+                            role_id=args.role,
+                            status="failed",
+                            attempts=[],
+                            warnings=[],
+                            checkpoint=None,
+                            session_action="manualTakeover",
+                            message=f"读取实时模型目录失败：{exc}",
+                        )
+        if live_error_result is not None:
+            result = live_error_result
         else:
             models = merge_model_metadata(local_models, live_models)
+            models, custom_providers, alias_to_key = merge_custom_and_native_models(
+                models, custom_store, include_host_native=False
+            )
+            has_custom_http = any(m.pool == "custom" for m in models.values())
+            split_cfg = custom_store.get("splitPolicy") or {}
+            eff_pool = args.pool or (split_cfg.get("rolePools") or {}).get(args.role) or split_cfg.get("defaultPool") or "auto"
+            if eff_pool == "host-native" or (not has_custom_http and eff_pool in {"auto", "custom"}):
+                eff_pool = "local"
             result = execute_models(
                 policy,
                 settings,
@@ -2907,6 +3539,9 @@ def execute_main(argv: list[str]) -> int:
                 approved_for_muse=args.approved_for_muse,
                 muse_delegate=muse_delegate,
                 modified_files=args.modified_file,
+                pool=eff_pool,
+                custom_providers=custom_providers,
+                alias_to_key=alias_to_key,
             )
 
     rendered = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
@@ -2994,7 +3629,23 @@ def build_route_document(
     avoid_models: set[str],
     max_candidates: int,
     probe_records: list[dict[str, Any]],
+    custom_store: dict[str, Any] | None = None,
+    pool_override: str | None = None,
+    include_host_native: bool = False,
 ) -> dict[str, Any]:
+    split_policy = (custom_store or {}).get("splitPolicy") if custom_store else None
+    has_enabled_custom = bool(
+        custom_store
+        and (
+            any(p.get("enabled", True) for p in custom_store.get("providers", []))
+            or any(m.get("enabled", True) for m in custom_store.get("customModels", []))
+        )
+    )
+    allow_host_subagent = (
+        include_host_native
+        or (has_enabled_custom and bool(split_policy and split_policy.get("includeHostNative")))
+        or pool_override == "host-native"
+    )
     roles = route_roles(
         policy,
         models,
@@ -3003,6 +3654,9 @@ def build_route_document(
         requested_roles=requested_roles,
         avoid_models=avoid_models,
         max_candidates=max_candidates,
+        split_policy=split_policy,
+        pool_override=pool_override,
+        allow_host_subagent=allow_host_subagent,
     )
     roles_with_provider: dict[str, Any] = {}
     for role_id, role in roles.items():
@@ -3028,6 +3682,8 @@ def build_route_document(
         )
     if dry_run:
         warnings.append("dry-run 未发送文本探针，未验证模型的真实响应能力")
+    elif not probe_records:
+        warnings.append("本次未执行文本探针，模型响应能力未得到新的验证")
     if not gateway_provider:
         warnings.append(
             "未指定 AgentTeams 网关 provider 名；不要把 Codex 的 "
@@ -3043,6 +3699,9 @@ def build_route_document(
     excluded_generation = sum(
         1 for model in models.values() if model.is_image_generation_model
     )
+    cm = load_custom_models_support()
+    effective_store = custom_store or cm.default_store()
+    pools_info = cm.pools_summary(models, effective_store)
     return {
         "schemaVersion": SCHEMA_VERSION,
         "generatedAt": iso_utc(),
@@ -3056,6 +3715,8 @@ def build_route_document(
             "excludedImageGenerationCount": excluded_generation,
             "liveModelsError": live_error,
         },
+        "pools": pools_info["counts"],
+        "splitPolicy": pools_info["splitPolicy"],
         "agentTeams": {
             "gatewayProvider": gateway_provider or None,
             "runtimeProvider": AGENTTEAMS_RUNTIME_PROVIDER,
@@ -3127,6 +3788,10 @@ def route_main(argv: list[str]) -> int:
         "--agentteams-provider",
         help="AgentTeams/Higress 网关 provider 名，例如 codex-local",
     )
+    parser.add_argument("--custom-models", type=Path, help="自定义模型与分流策略 JSON 路径")
+    parser.add_argument("--no-custom-models", action="store_true", help="忽略本地 custom-models.json")
+    parser.add_argument("--pool", choices=("auto", "custom", "local", "local-gateway", "host-native"), help="覆盖全部角色的目标模型池")
+    parser.add_argument("--include-host-native", action="store_true", help="将宿主原生模型档位（如 Antigravity Pro/Flash）纳入候选")
     parser.add_argument("--format", choices=("json", "yaml"), default="json")
     parser.add_argument("--output", type=Path, help="原子写入输出文件")
     parser.add_argument("--quiet", action="store_true", help="写入文件时不打印内容")
@@ -3140,20 +3805,52 @@ def route_main(argv: list[str]) -> int:
     policy = load_policy(args.policy)
     defaults = policy.get("defaults", {})
     max_candidates = int(defaults.get("maxCandidatesPerRole") or 4)
-    catalog_path = args.catalog or find_default_catalog()
-    local_models = load_catalog(catalog_path)
-    config_path = args.config or find_default_config()
-    settings = load_api_settings(
-        config_path,
-        base_url_override=args.base_url,
-        token_env=args.token_env,
+    custom_auto = (args.config is None and args.catalog is None) or bool(os.environ.get("CODING_HUB_STATE_DIR"))
+    custom_store, custom_warn = load_custom_store_for_cli(
+        args.custom_models,
+        disabled=args.no_custom_models,
+        auto_enabled=custom_auto,
     )
+    split_cfg = custom_store.get("splitPolicy") or {}
+    has_enabled_custom = any(
+        p.get("enabled", True) for p in custom_store.get("providers", [])
+    ) or any(
+        m.get("enabled", True) for m in custom_store.get("customModels", [])
+    )
+    include_native = bool(
+        args.include_host_native
+        or args.pool == "host-native"
+        or (has_enabled_custom and split_cfg.get("includeHostNative"))
+        or any(v == "host-native" for v in (split_cfg.get("rolePools") or {}).values())
+    )
+    catalog_path = args.catalog or find_default_catalog()
+    try:
+        local_models = load_catalog(catalog_path)
+    except RouterError:
+        if not has_enabled_custom and not include_native:
+            raise
+        local_models = {}
+    config_path = args.config or find_default_config()
+    try:
+        settings = load_api_settings(
+            config_path,
+            base_url_override=args.base_url,
+            token_env=args.token_env,
+        )
+    except RouterError:
+        if not has_enabled_custom and not (args.offline and (local_models or include_native)):
+            raise
+        settings = ApiSettings(
+            provider="custom-only",
+            base_url="http://127.0.0.1:1/v1",
+            wire_api="responses",
+        )
     health_state = load_health_state(args.health_state)
 
     live_models: dict[str, ModelInfo] | None = None
     live_error: str | None = None
     provider_auth_blocked = False
-    if not args.offline:
+    if not args.offline and settings.provider != "custom-only":
         try:
             live_models = fetch_live_models(settings, args.models_timeout)
         except ApiRequestError as exc:
@@ -3175,17 +3872,22 @@ def route_main(argv: list[str]) -> int:
             else:
                 live_error = redact_text(str(exc))
     models = merge_model_metadata(local_models, live_models)
+    models, _, _ = merge_custom_and_native_models(
+        models,
+        custom_store,
+        include_host_native=include_native,
+    )
     requested_roles = parse_roles(args.role)
     probe_records: list[dict[str, Any]] = []
 
-    if args.probe:
+    if args.probe and live_models is not None:
         preliminary_limit = int(
-            defaults.get("maxNetworkProbes") or args.probe_limit
+            defaults.get("maxNetworkProbes", args.probe_limit)
         )
         probe_records, provider_auth_failed = probe_candidates(
             settings,
             policy,
-            models,
+            {k: v for k, v in models.items() if v.pool == "local" and v.execution_transport == "http-api"},
             health_state,
             requested_roles=requested_roles,
             max_candidates=max_candidates,
@@ -3196,6 +3898,7 @@ def route_main(argv: list[str]) -> int:
         if args.health_state:
             save_health_state(args.health_state, health_state)
         if provider_auth_failed:
+            provider_auth_blocked = True
             live_error = "health probe 返回 HTTP 401；模型降级不能修复 provider 认证"
 
     document = build_route_document(
@@ -3212,7 +3915,12 @@ def route_main(argv: list[str]) -> int:
         avoid_models=set(args.avoid_model),
         max_candidates=max_candidates,
         probe_records=probe_records,
+        custom_store=custom_store,
+        pool_override=args.pool,
+        include_host_native=include_native,
     )
+    if custom_warn:
+        document["warnings"].append(custom_warn)
     rendered = render_output(document, args.format)
     if args.output:
         atomic_write_text(args.output, rendered)
@@ -3223,6 +3931,8 @@ def route_main(argv: list[str]) -> int:
     routeable = all(
         bool(role.get("selected")) for role in document["roles"].values()
     )
+    if args.probe and live_models is None:
+        return 2
     return 0 if routeable and not provider_auth_blocked else 2
 
 
@@ -3279,15 +3989,142 @@ def record_failure_main(argv: list[str]) -> int:
     return 0
 
 
+def custom_models_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="管理自定义模型、Powertools 同步与任务分流策略")
+    parser.add_argument("--state-dir", type=Path, help="覆盖状态目录")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="查看当前自定义模型与 Powertools 检测状态")
+    sub.add_parser("sync-powertools", help="从 Powertools 导入自定义供应商元数据")
+    add_p = sub.add_parser("add-provider", help="新增或更新一个自定义供应商与模型列表")
+    add_p.add_argument("--id", required=True)
+    add_p.add_argument("--name", required=True)
+    add_p.add_argument("--protocol", choices=("openai", "openai-responses", "anthropic", "gemini"), default="openai")
+    add_p.add_argument("--base-url", required=True)
+    add_p.add_argument("--token-env")
+    add_p.add_argument("--models", default="", help="逗号分隔模型 ID")
+    add_p.add_argument("--mapping", action="append", default=[], help="alias=targetModel，可重复")
+    add_p.add_argument("--context-window", type=int, default=128000)
+    add_p.add_argument("--disabled", action="store_true", help="写入但先保持停用状态")
+    tog_p = sub.add_parser("toggle-provider", help="启用或停用指定自定义供应商")
+    tog_p.add_argument("--id", required=True)
+    tog_p.add_argument("--enabled", choices=("true", "false"), required=True)
+    rem_p = sub.add_parser("remove-provider", help="删除指定自定义供应商")
+    rem_p.add_argument("--id", required=True)
+    split_p = sub.add_parser("set-split", help="设置角色对应的模型池拆分规则")
+    split_p.add_argument("--include-host-native", choices=("true", "false"))
+    split_p.add_argument("--default-pool", choices=("auto", "custom", "local", "local-gateway", "host-native"))
+    split_p.add_argument("--role-pool", action="append", default=[], help="role=pool，可重复")
+    args = parser.parse_args(argv)
+
+    cm = load_custom_models_support()
+    root = (args.state_dir.expanduser().resolve() if args.state_dir else default_state_dir())
+    if args.action == "status":
+        store, read_err = cm.read_store(root)
+        try:
+            local_models = load_catalog(find_default_catalog())
+        except RouterError:
+            local_models = {}
+        split_cfg = store.get("splitPolicy") or {}
+        has_enabled_custom = any(
+            p.get("enabled", True) for p in store.get("providers", [])
+        ) or any(
+            m.get("enabled", True) for m in store.get("customModels", [])
+        )
+        include_native = bool(
+            (has_enabled_custom and split_cfg.get("includeHostNative"))
+            or any(v == "host-native" for v in (split_cfg.get("rolePools") or {}).values())
+        )
+        models_map, _, _ = merge_custom_and_native_models(
+            local_models, store, include_host_native=include_native
+        )
+        print(json.dumps(cm.document(root, store=store, error=read_err, models_map=models_map), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "sync-powertools":
+        saved, stats = cm.sync_powertools(root)
+        print(json.dumps({"store": saved, **stats}, ensure_ascii=False, indent=2))
+        return 0
+    store, _ = cm.read_store(root)
+    if args.action == "add-provider":
+        mapping: dict[str, str] = {}
+        for item in args.mapping:
+            alias, sep, target = item.partition("=")
+            if not sep:
+                raise RouterError(f"无效的 --mapping 格式（应为 alias=target）: {item}")
+            mapping[alias.strip()] = target.strip()
+        model_list = [m.strip() for m in str(args.models or "").split(",") if m.strip()]
+        if not model_list and not mapping:
+            raise RouterError("至少需要一个模型 ID（--models）或一条映射（--mapping）")
+        new_prov = {
+            "id": args.id,
+            "name": args.name,
+            "source": "manual",
+            "protocol": args.protocol,
+            "baseUrl": args.base_url,
+            "tokenEnv": args.token_env,
+            "enabled": not args.disabled,
+            "models": model_list,
+            "modelMapping": mapping,
+            "defaultContextWindow": args.context_window,
+            "defaultSupportsTools": True,
+        }
+        providers = [p for p in store["providers"] if p["id"].casefold() != args.id.casefold()]
+        providers.append(new_prov)
+        saved = cm.save_store(root, {**store, "providers": providers})
+        print(json.dumps(saved, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "toggle-provider":
+        target_enabled = args.enabled == "true"
+        found = False
+        providers = []
+        for p in store["providers"]:
+            if p["id"].casefold() == args.id.casefold():
+                found = True
+                providers.append({**p, "enabled": target_enabled})
+            else:
+                providers.append(p)
+        if not found:
+            raise RouterError(f"未找到自定义供应商: {args.id}")
+        saved = cm.save_store(root, {**store, "providers": providers})
+        print(json.dumps(saved, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "remove-provider":
+        providers = [p for p in store["providers"] if p["id"].casefold() != args.id.casefold()]
+        models = [m for m in store["customModels"] if m["providerId"].casefold() != args.id.casefold()]
+        saved = cm.save_store(root, {**store, "providers": providers, "customModels": models})
+        print(json.dumps(saved, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "set-split":
+        split_policy = dict(store.get("splitPolicy") or cm.default_split_policy())
+        if args.include_host_native is not None:
+            split_policy["includeHostNative"] = args.include_host_native == "true"
+        if args.default_pool is not None:
+            split_policy["defaultPool"] = args.default_pool
+        role_pools = dict(split_policy.get("rolePools") or {})
+        for item in args.role_pool:
+            role_key, sep, pool_val = item.partition("=")
+            if not sep:
+                raise RouterError(f"无效的 --role-pool 格式（应为 role=pool）: {item}")
+            role_pools[role_key.strip()] = pool_val.strip()
+        split_policy["rolePools"] = role_pools
+        saved = cm.save_store(root, {**store, "splitPolicy": split_policy})
+        print(json.dumps(saved, ensure_ascii=False, indent=2))
+        return 0
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     actual_argv = list(sys.argv[1:] if argv is None else argv)
     try:
+        if actual_argv and actual_argv[0] == "custom-models":
+            return custom_models_main(actual_argv[1:])
         if actual_argv and actual_argv[0] == "record-failure":
             return record_failure_main(actual_argv[1:])
         if actual_argv and actual_argv[0] == "execute":
             return execute_main(actual_argv[1:])
+        if actual_argv and actual_argv[0] == "route":
+            return route_main(actual_argv[1:])
         return route_main(actual_argv)
-    except RouterError as exc:
+    except (RouterError, ValueError) as exc:
         print(f"错误: {redact_text(str(exc))}", file=sys.stderr)
         return 1
 

@@ -1,0 +1,5 @@
+# Compatibility name only: Manager, Leader, and Worker use the same Harness.
+# Build qwenpaw/Dockerfile first and pass that image as QWENPAW_HARNESS_IMAGE.
+# No role-specific layers or entrypoint are added here.
+ARG QWENPAW_HARNESS_IMAGE
+FROM ${QWENPAW_HARNESS_IMAGE}

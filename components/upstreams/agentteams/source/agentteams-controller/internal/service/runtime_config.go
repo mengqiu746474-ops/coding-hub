@@ -1,0 +1,768 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/agentconfig"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/observability"
+	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/oss"
+	"sigs.k8s.io/yaml"
+)
+
+const (
+	memberRuntimeConfigKind = "MemberRuntimeConfig"
+	nativeConfigModel       = "native-config"
+	// runtimeGatewayProviderID is the only provider id projected into a
+	// managed member's runtime config. The gateway provider named by
+	// spec.modelProvider is resolved separately for the AI route, gateway
+	// URL and consumer authorization; forwarding that name as a runtime
+	// provider id can collide with a QwenPaw built-in provider (for example
+	// "deepseek") and make the worker fail its base-URL readback.
+	runtimeGatewayProviderID = "agentteams-gateway"
+)
+
+func memberRuntimeConfigObjectKey(runtimeName string) string {
+	return fmt.Sprintf("agents/%s/runtime/runtime.yaml", runtimeName)
+}
+
+// WorkerRuntimeConfigGeneration binds a native cache to the Controller's
+// current desired config. Never infer it from a Harness-private config file.
+func WorkerRuntimeConfigGeneration(ctx context.Context, store oss.StorageClient, name, runtime string) (int64, error) {
+	if _, err := workerMatrixPrefix(name); err != nil {
+		return 0, err
+	}
+	data, err := store.GetObject(ctx, memberRuntimeConfigObjectKey(name))
+	if err != nil {
+		return 0, err
+	}
+	var doc memberRuntimeConfigDocument
+	if yaml.Unmarshal(data, &doc) != nil || doc.APIVersion != "agentteams.io/v1beta1" || doc.Kind != memberRuntimeConfigKind || doc.Member.RuntimeName != name || doc.Member.Runtime != runtime || doc.Storage.MemberPrefix != "agents/"+name || doc.Metadata.Generation < 0 {
+		return 0, fmt.Errorf("Worker runtime configuration identity unavailable")
+	}
+	return doc.Metadata.Generation, nil
+}
+
+// A Worker CR generation also changes for lifecycle operations such as restart.
+// The public configuration version changes only when its effective content does.
+func preserveRuntimeConfigGeneration(ctx context.Context, store oss.StorageClient, key string, doc *memberRuntimeConfigDocument) error {
+	data, err := store.GetObject(ctx, key)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var previous memberRuntimeConfigDocument
+	if err := yaml.Unmarshal(data, &previous); err != nil {
+		return err
+	}
+	oldGeneration := previous.Metadata.Generation
+	old, next := previous, *doc
+	old.Metadata, next.Metadata = memberRuntimeConfigMetadata{}, memberRuntimeConfigMetadata{}
+	a, err := json.Marshal(old)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(a, b) {
+		doc.Metadata.Generation = oldGeneration
+	} else if doc.Metadata.Generation <= oldGeneration {
+		doc.Metadata.Generation = oldGeneration + 1
+	}
+	return nil
+}
+
+// Managers use the same desired-state contract as team members. The CR name
+// and Matrix/storage identity remain separate (default versus manager).
+func (d *Deployer) deployManagerRuntimeConfig(ctx context.Context, req ManagerDeployRequest) error {
+	spec := v1beta1.WorkerSpec{
+		Runtime: req.Spec.Runtime, Model: req.Spec.Model, ModelProvider: req.Spec.ModelProvider,
+		Soul: req.Spec.Soul, Agents: req.Spec.Agents, Skills: req.Spec.Skills,
+		ApprovalMode: req.Spec.ApprovalMode, McpServers: req.Spec.McpServers, Package: req.Spec.Package, State: req.Spec.State,
+	}
+	doc, err := d.memberRuntimeConfigDocument(MemberRuntimeConfigDeployRequest{
+		Name: req.Name, RuntimeName: "manager", Role: "manager", Spec: spec,
+		Observability: req.Observability,
+		Generation:    req.Generation, MatrixUserID: req.MatrixUserID,
+		PersonalRoomID: req.RoomID, AIGatewayURL: req.AIGatewayURL,
+	}, "manager")
+	if err != nil {
+		return err
+	}
+	doc.Credentials.MatrixTokenEnv = "AGENTTEAMS_MANAGER_MATRIX_TOKEN"
+	doc.Credentials.GatewayKeyEnv = "AGENTTEAMS_MANAGER_GATEWAY_KEY"
+	store := d.managerConfig
+	if store == nil {
+		store = NewManagerConfigStore(ManagerConfigStoreConfig{OSS: d.oss})
+	}
+	return store.PutManagerRuntimeConfig(ctx, doc)
+}
+
+type memberRuntimeConfigDocument struct {
+	APIVersion        string                                `json:"apiVersion"`
+	Kind              string                                `json:"kind"`
+	Metadata          memberRuntimeConfigMetadata           `json:"metadata"`
+	Team              *memberRuntimeConfigTeam              `json:"team,omitempty"`
+	Member            memberRuntimeConfigMember             `json:"member"`
+	Matrix            *memberRuntimeConfigMatrix            `json:"matrix,omitempty"`
+	Desired           memberRuntimeConfigDesired            `json:"desired"`
+	Storage           memberRuntimeConfigStorage            `json:"storage"`
+	AgentIdentityData *memberRuntimeConfigAgentIdentityData `json:"agentIdentityData,omitempty"`
+	Credentials       memberRuntimeConfigCredentials        `json:"credentials"`
+}
+
+type memberRuntimeConfigMetadata struct {
+	Generation int64  `json:"generation,omitempty"`
+	UpdatedAt  string `json:"updatedAt"`
+}
+
+type memberRuntimeConfigTeam struct {
+	Name              string                        `json:"name,omitempty"`
+	StorageID         string                        `json:"storageId,omitempty"`
+	TeamRoomID        string                        `json:"teamRoomId,omitempty"`
+	LeaderName        string                        `json:"leaderName,omitempty"`
+	LeaderRuntimeName string                        `json:"leaderRuntimeName,omitempty"`
+	LeaderDMRoomID    string                        `json:"leaderDmRoomId,omitempty"`
+	Admin             *memberRuntimeConfigTeamAdmin `json:"admin,omitempty"`
+	Members           []RuntimeConfigTeamMember     `json:"members,omitempty"`
+}
+
+type memberRuntimeConfigTeamAdmin struct {
+	Name         string `json:"name,omitempty"`
+	MatrixUserID string `json:"matrixUserId,omitempty"`
+}
+
+type memberRuntimeConfigMember struct {
+	Name           string `json:"name,omitempty"`
+	RuntimeName    string `json:"runtimeName"`
+	Role           string `json:"role,omitempty"`
+	Runtime        string `json:"runtime"`
+	MatrixUserID   string `json:"matrixUserId,omitempty"`
+	PersonalRoomID string `json:"personalRoomId,omitempty"`
+}
+
+type memberRuntimeConfigMatrix struct {
+	AccessToken string `json:"accessToken,omitempty"`
+	// Transport is the Controller-resolved endpoint/policy, independent of
+	// native device state. Credentials are resolved through their bindings.
+	Transport map[string]any `json:"transport,omitempty"`
+}
+
+type memberRuntimeConfigDesired struct {
+	ApprovalMode       string                            `json:"approvalMode,omitempty"`
+	Model              *memberRuntimeConfigModel         `json:"model,omitempty"`
+	SubagentModel      *memberRuntimeConfigModel         `json:"subagentModel,omitempty"`
+	AgentPackage       *memberRuntimeConfigAgentPackage  `json:"agentPackage,omitempty"`
+	InlineConfig       *memberRuntimeConfigInlineConfig  `json:"inlineConfig,omitempty"`
+	SkillRegistry      *memberRuntimeConfigSkillRegistry `json:"skillRegistry,omitempty"`
+	MCPServers         []v1beta1.MCPServer               `json:"mcpServers,omitempty"`
+	ChannelPolicy      *v1beta1.ChannelPolicySpec        `json:"channelPolicy,omitempty"`
+	AgentIdentity      *v1beta1.AgentIdentitySpec        `json:"agentIdentity,omitempty"`
+	CredentialBindings []v1beta1.CredentialBinding       `json:"credentialBindings,omitempty"`
+	Channels           *memberRuntimeConfigChannels      `json:"channels,omitempty"`
+	Skills             []string                          `json:"skills,omitempty"`
+	State              string                            `json:"state"`
+	Heartbeat          *memberRuntimeConfigHeartbeat     `json:"heartbeat,omitempty"`
+	Observability      *observability.WorkerSettings     `json:"observability,omitempty"`
+}
+
+type memberRuntimeConfigHeartbeat struct {
+	Enabled bool   `json:"enabled"`
+	Every   string `json:"every"`
+}
+
+type memberRuntimeConfigModel struct {
+	ProviderID string   `json:"providerId"`
+	Model      string   `json:"model"`
+	GatewayURL string   `json:"gatewayUrl,omitempty"`
+	GatewayKey string   `json:"gatewayKey,omitempty"`
+	Input      []string `json:"input,omitempty"` // model input modalities, e.g. ["text", "image"]
+}
+
+type memberRuntimeConfigAgentPackage struct {
+	Ref string `json:"ref"`
+}
+
+type memberRuntimeConfigInlineConfig struct {
+	Identity string `json:"identity,omitempty"`
+	Soul     string `json:"soul,omitempty"`
+	Agents   string `json:"agents,omitempty"`
+}
+
+type memberRuntimeConfigSkillRegistry struct {
+	Provider string `json:"provider,omitempty"`
+	URL      string `json:"url,omitempty"`
+	AuthType string `json:"authType,omitempty"`
+}
+
+type memberRuntimeConfigChannels struct {
+	DingTalk *memberRuntimeConfigDingTalkChannel `json:"dingtalk,omitempty"`
+	Matrix   *memberRuntimeConfigMatrixChannel   `json:"matrix,omitempty"`
+}
+
+type memberRuntimeConfigMatrixChannel struct {
+	FilterThinking     bool `json:"filter_thinking"`
+	FilterToolMessages bool `json:"filter_tool_messages"`
+}
+
+type memberRuntimeConfigDingTalkChannel struct {
+	Enabled            bool   `json:"enabled"`
+	ClientID           string `json:"client_id,omitempty"`
+	ClientSecret       string `json:"client_secret,omitempty"`
+	RobotCode          string `json:"robot_code,omitempty"`
+	FilterThinking     bool   `json:"filter_thinking"`
+	FilterToolMessages bool   `json:"filter_tool_messages"`
+	StreamingEnabled   bool   `json:"streaming_enabled"`
+	MessageType        string `json:"message_type,omitempty"`
+	CardTemplateID     string `json:"card_template_id,omitempty"`
+	CardTemplateKey    string `json:"card_template_key,omitempty"`
+	CardAutoLayout     bool   `json:"card_auto_layout"`
+}
+
+type memberRuntimeConfigStorage struct {
+	Provider           string `json:"provider,omitempty"`
+	Bucket             string `json:"bucket,omitempty"`
+	Endpoint           string `json:"endpoint,omitempty"`
+	TeamPrefix         string `json:"teamPrefix,omitempty"`
+	SharedPrefix       string `json:"sharedPrefix"`
+	GlobalSharedPrefix string `json:"globalSharedPrefix"`
+	MemberPrefix       string `json:"memberPrefix"`
+}
+
+type memberRuntimeConfigAgentIdentityData struct {
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+type memberRuntimeConfigCredentials struct {
+	MatrixTokenEnv          string `json:"matrixTokenEnv"`
+	GatewayKeyEnv           string `json:"gatewayKeyEnv"`
+	TraceHeadersEnv         string `json:"traceHeadersEnv,omitempty"`
+	StorageAccessKeyEnv     string `json:"storageAccessKeyEnv"`
+	StorageSecretKeyEnv     string `json:"storageSecretKeyEnv"`
+	ServiceAccountTokenPath string `json:"serviceAccountTokenPath"`
+}
+
+// DeployMemberRuntimeConfig writes the controller-to-runtime desired-state
+// snapshot consumed by managed worker runtimes such as QwenPaw.
+func (d *Deployer) DeployMemberRuntimeConfig(ctx context.Context, req MemberRuntimeConfigDeployRequest) error {
+	if d.oss == nil {
+		return fmt.Errorf("OSS client is required to deploy runtime config")
+	}
+	runtimeName := strings.TrimSpace(req.RuntimeName)
+	if runtimeName == "" {
+		runtimeName = strings.TrimSpace(req.Name)
+	}
+	if runtimeName == "" {
+		return fmt.Errorf("runtimeName is required")
+	}
+	if err := validateRuntimeCredentialContract(req.Spec); err != nil {
+		return err
+	}
+
+	doc, err := d.memberRuntimeConfigDocument(req, runtimeName)
+	if err != nil {
+		return err
+	}
+	if doc.Team == nil && !req.DropTeamContext {
+		d.preserveExistingRuntimeTeamContext(ctx, runtimeName, &doc)
+	}
+	if err := d.projectRuntimeMatrixTransport(ctx, runtimeName, &doc, req.MatrixAllowLists); err != nil {
+		return err
+	}
+	if err := preserveRuntimeConfigGeneration(ctx, d.oss, memberRuntimeConfigObjectKey(runtimeName), &doc); err != nil {
+		return fmt.Errorf("read runtime config generation: %w", err)
+	}
+	payload, err := yaml.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("marshal runtime config: %w", err)
+	}
+	key := memberRuntimeConfigObjectKey(runtimeName)
+	if err := d.oss.PutObject(ctx, key, payload); err != nil {
+		return fmt.Errorf("write runtime config: %w", err)
+	}
+	return nil
+}
+
+// MergeMemberRuntimeTeamContext updates only the team-facing part of an
+// existing runtime.yaml. It is used for remote-managed local workers whose
+// WorkerReconciler owns sensitive runtime fields such as matrix tokens and
+// gateway keys.
+func (d *Deployer) MergeMemberRuntimeTeamContext(ctx context.Context, req MemberRuntimeConfigDeployRequest) error {
+	if d.oss == nil {
+		return fmt.Errorf("OSS client is required to deploy runtime config")
+	}
+	runtimeName := strings.TrimSpace(req.RuntimeName)
+	if runtimeName == "" {
+		runtimeName = strings.TrimSpace(req.Name)
+	}
+	if runtimeName == "" {
+		return fmt.Errorf("runtimeName is required")
+	}
+
+	key := memberRuntimeConfigObjectKey(runtimeName)
+	existingPayload, err := d.oss.GetObject(ctx, key)
+	if err != nil {
+		return fmt.Errorf("read runtime config: %w", err)
+	}
+	var doc memberRuntimeConfigDocument
+	if err := yaml.Unmarshal(existingPayload, &doc); err != nil {
+		return fmt.Errorf("unmarshal runtime config: %w", err)
+	}
+	if doc.APIVersion == "" {
+		doc.APIVersion = "agentteams.io/v1beta1"
+	}
+	if doc.Kind == "" {
+		doc.Kind = memberRuntimeConfigKind
+	}
+	if req.Generation != 0 {
+		doc.Metadata.Generation = req.Generation
+	}
+	doc.Metadata.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if req.Name != "" {
+		doc.Member.Name = req.Name
+	}
+	doc.Member.RuntimeName = runtimeName
+	if req.Role != "" {
+		doc.Member.Role = req.Role
+	}
+	if req.MatrixUserID != "" {
+		doc.Member.MatrixUserID = req.MatrixUserID
+	}
+	if req.PersonalRoomID != "" {
+		doc.Member.PersonalRoomID = req.PersonalRoomID
+	}
+	applyRuntimeTeamContext(&doc, req)
+	if err := d.projectRuntimeMatrixTransport(ctx, runtimeName, &doc, req.MatrixAllowLists); err != nil {
+		return err
+	}
+	if err := preserveRuntimeConfigGeneration(ctx, d.oss, key, &doc); err != nil {
+		return fmt.Errorf("read runtime config generation: %w", err)
+	}
+
+	payload, err := yaml.Marshal(doc)
+	if err != nil {
+		return fmt.Errorf("marshal runtime config: %w", err)
+	}
+	if err := d.oss.PutObject(ctx, key, payload); err != nil {
+		return fmt.Errorf("write runtime config: %w", err)
+	}
+	return nil
+}
+
+func (d *Deployer) projectRuntimeMatrixTransport(ctx context.Context, name string, doc *memberRuntimeConfigDocument, policy *RuntimeMatrixAllowLists) error {
+	var config struct {
+		Channels struct {
+			Matrix map[string]any `json:"matrix"`
+		} `json:"channels"`
+		Messages struct {
+			GroupChat struct {
+				HistoryLimit *int `json:"historyLimit"`
+			} `json:"groupChat"`
+		} `json:"messages"`
+	}
+	if backend.UsesMemberRuntimeConfig(doc.Member.Runtime) && d.agentConfig != nil {
+		// A fresh YAML-native Worker has no OpenClaw file. Generate its
+		// transport from the same Controller settings as file-based Workers.
+		channel := d.agentConfig.WorkerMatrixChannel(agentconfig.WorkerConfigRequest{
+			WorkerName: name, PersonalRoomID: doc.Member.PersonalRoomID,
+			ChannelPolicy: workerChannelPolicy(doc.Desired.ChannelPolicy),
+		})
+		if policy != nil {
+			channel["groupAllowFrom"] = append([]string{}, policy.GroupAllowFrom...)
+			channel["dm"].(map[string]any)["allowFrom"] = append([]string{}, policy.DMAllowFrom...)
+		} else if doc.Team != nil && doc.Matrix != nil && doc.Matrix.Transport != nil {
+			// A standalone reconcile may preserve the Team controller's last
+			// document. Its Team membership and resolved allowlists stay together.
+			for _, key := range []string{"groupAllowFrom", "dm"} {
+				if previous, ok := doc.Matrix.Transport[key]; ok {
+					channel[key] = previous
+				}
+			}
+		}
+		config.Channels.Matrix = channel
+	} else {
+		// File-based Workers can also carry Human grants and operator-owned
+		// entries in their existing Worker-level compatibility projection.
+		body, err := d.oss.GetObject(ctx, "agents/"+name+"/openclaw.json")
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read Worker Matrix projection: %w", err)
+		}
+		if err := json.Unmarshal(body, &config); err != nil {
+			return fmt.Errorf("decode Worker Matrix projection: %w", err)
+		}
+	}
+	if config.Channels.Matrix == nil {
+		return nil
+	}
+	transport := map[string]any{}
+	for _, key := range []string{"homeserver", "encryption", "groupPolicy", "groupAllowFrom", "requireMention", "freeResponseRooms", "autoThread", "dmMentionThreads", "historyLimit"} {
+		if value, ok := config.Channels.Matrix[key]; ok {
+			transport[key] = value
+		}
+	}
+	if dm, ok := config.Channels.Matrix["dm"].(map[string]any); ok {
+		policy := map[string]any{}
+		for _, key := range []string{"policy", "allowFrom"} {
+			if value, ok := dm[key]; ok {
+				policy[key] = value
+			}
+		}
+		transport["dm"] = policy
+	}
+	if _, ok := transport["historyLimit"]; !ok && config.Messages.GroupChat.HistoryLimit != nil {
+		transport["historyLimit"] = *config.Messages.GroupChat.HistoryLimit
+	}
+	if len(transport) != 0 {
+		if doc.Matrix == nil {
+			doc.Matrix = &memberRuntimeConfigMatrix{}
+		}
+		doc.Matrix.Transport = transport
+	}
+	return nil
+}
+
+func (d *Deployer) memberRuntimeConfigDocument(req MemberRuntimeConfigDeployRequest, runtimeName string) (memberRuntimeConfigDocument, error) {
+	runtime := strings.TrimSpace(req.Runtime)
+	if runtime == "" {
+		runtime = req.Spec.Runtime
+	}
+	if runtime == "" {
+		runtime = backend.ResolveRuntime("", "")
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		role = "worker"
+	}
+
+	desired := memberRuntimeConfigDesired{
+		ApprovalMode:       req.Spec.ApprovalMode,
+		MCPServers:         req.Spec.McpServers,
+		ChannelPolicy:      req.Spec.ChannelPolicy,
+		AgentIdentity:      runtimeAgentIdentity(req.Spec),
+		CredentialBindings: copyCredentialBindings(req.Spec.CredentialBindings),
+		Skills:             runtimeSkillNames(req.Spec),
+		State:              req.Spec.DesiredState(),
+		Observability:      req.Observability,
+	}
+	if role != "manager" {
+		heartbeat := agentconfig.ResolveLLMHeartbeat(req.Spec.LlmHeartbeatEnabled, req.Heartbeat)
+		desired.Heartbeat = &memberRuntimeConfigHeartbeat{Enabled: heartbeat.Enabled, Every: heartbeat.Every}
+	}
+	if req.Spec.Model != "" && !isNativeConfigModel(req.Spec.Model) {
+		gatewayURL := strings.TrimSpace(req.AIGatewayURL)
+		if gatewayURL == "" {
+			gatewayURL = d.runtimeProjection.AIGatewayURL
+		}
+		desired.Model = &memberRuntimeConfigModel{
+			ProviderID: providerIDFromSpec(req.Spec.ModelProvider),
+			Model:      req.Spec.Model,
+			GatewayURL: gatewayURL,
+			GatewayKey: strings.TrimSpace(req.GatewayKey),
+			Input:      d.agentConfig.ResolveModelInput(req.Spec.Model),
+		}
+	}
+	// Subagent model: callers pass the resolved value (worker value wins
+	// over the team default). Mirrors the openclaw.json projection so
+	// runtimes that consume this document apply the override at
+	// startup/recreation, not only through the controller hot apply.
+	if req.SubagentModel != "" {
+		desired.SubagentModel = &memberRuntimeConfigModel{
+			ProviderID: providerIDFromSpec(req.Spec.ModelProvider),
+			Model:      req.SubagentModel,
+		}
+	}
+	if req.Spec.Package != "" {
+		desired.AgentPackage = &memberRuntimeConfigAgentPackage{Ref: req.Spec.Package}
+	}
+	if req.Spec.Identity != "" || req.Spec.Soul != "" || req.Spec.Agents != "" {
+		desired.InlineConfig = &memberRuntimeConfigInlineConfig{
+			Identity: req.Spec.Identity,
+			Soul:     req.Spec.Soul,
+			Agents:   req.Spec.Agents,
+		}
+	}
+	if req.SkillRegistryURL != "" || req.SkillRegistryAuthType != "" {
+		desired.SkillRegistry = &memberRuntimeConfigSkillRegistry{
+			Provider: "nacos",
+			URL:      req.SkillRegistryURL,
+			AuthType: req.SkillRegistryAuthType,
+		}
+	}
+	channels, err := memberRuntimeConfigChannelsFromSpec(req.Spec)
+	if err != nil {
+		return memberRuntimeConfigDocument{}, err
+	}
+	desired.Channels = channels
+
+	doc := memberRuntimeConfigDocument{
+		APIVersion: "agentteams.io/v1beta1",
+		Kind:       memberRuntimeConfigKind,
+		Metadata: memberRuntimeConfigMetadata{
+			Generation: req.Generation,
+			UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
+		},
+		Member: memberRuntimeConfigMember{
+			Name:           req.Name,
+			RuntimeName:    runtimeName,
+			Role:           role,
+			Runtime:        runtime,
+			MatrixUserID:   req.MatrixUserID,
+			PersonalRoomID: req.PersonalRoomID,
+		},
+		Desired: desired,
+		Storage: memberRuntimeConfigStorage{
+			Provider:           d.runtimeProjection.StorageProvider,
+			Bucket:             d.runtimeProjection.StorageBucket,
+			Endpoint:           d.runtimeProjection.StorageEndpoint,
+			SharedPrefix:       "shared",
+			GlobalSharedPrefix: "shared",
+			MemberPrefix:       "agents/" + runtimeName,
+		},
+		AgentIdentityData: runtimeAgentIdentityData(req.Spec, d.runtimeProjection),
+		Credentials: memberRuntimeConfigCredentials{
+			MatrixTokenEnv:          "AGENTTEAMS_WORKER_MATRIX_TOKEN",
+			GatewayKeyEnv:           "AGENTTEAMS_WORKER_GATEWAY_KEY",
+			TraceHeadersEnv:         "OTEL_EXPORTER_OTLP_HEADERS",
+			StorageAccessKeyEnv:     "AGENTTEAMS_FS_ACCESS_KEY",
+			StorageSecretKeyEnv:     "AGENTTEAMS_FS_SECRET_KEY",
+			ServiceAccountTokenPath: "/var/run/secrets/agentteams/token",
+		},
+	}
+	if req.MatrixAccessToken != "" {
+		doc.Matrix = &memberRuntimeConfigMatrix{AccessToken: req.MatrixAccessToken}
+	}
+
+	applyRuntimeTeamContext(&doc, req)
+
+	return doc, nil
+}
+
+func runtimeSkillNames(spec v1beta1.WorkerSpec) []string {
+	seen := make(map[string]struct{})
+	var names []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	for _, name := range spec.Skills {
+		add(name)
+	}
+	for _, source := range spec.RemoteSkills {
+		for _, skill := range source.Skills {
+			add(skill.Name)
+		}
+	}
+	return names
+}
+
+func isNativeConfigModel(model string) bool {
+	return strings.EqualFold(strings.TrimSpace(model), nativeConfigModel)
+}
+
+// providerIDFromSpec returns the runtime provider id projected into the
+// member's runtime config. It is intentionally independent of the gateway
+// provider name: spec.modelProvider is resolved by the controller for the AI
+// route and gateway URL, but the runtime always uses the non-built-in gateway
+// provider entry. This keeps arbitrary gateway provider names (including
+// names that match QwenPaw built-ins) from leaking into the runtime.
+func providerIDFromSpec(_ string) string {
+	return runtimeGatewayProviderID
+}
+
+func memberRuntimeConfigChannelsFromSpec(spec v1beta1.WorkerSpec) (*memberRuntimeConfigChannels, error) {
+	if spec.Channels == nil {
+		return nil, nil
+	}
+	channels := &memberRuntimeConfigChannels{}
+	if spec.Channels.DingTalk != nil {
+		dingtalk, err := memberRuntimeConfigDingTalkFromSpec(spec.Channels.DingTalk)
+		if err != nil {
+			return nil, err
+		}
+		channels.DingTalk = dingtalk
+	}
+	if spec.Channels.Matrix != nil {
+		channels.Matrix = memberRuntimeConfigMatrixFromSpec(spec.Channels.Matrix)
+	}
+	if channels.DingTalk == nil && channels.Matrix == nil {
+		return nil, nil
+	}
+	return channels, nil
+}
+
+func memberRuntimeConfigMatrixFromSpec(spec *v1beta1.MatrixChannelSpec) *memberRuntimeConfigMatrixChannel {
+	return &memberRuntimeConfigMatrixChannel{
+		FilterThinking:     !spec.ShowThinking,
+		FilterToolMessages: !spec.ShowToolCalls,
+	}
+}
+
+func memberRuntimeConfigDingTalkFromSpec(spec *v1beta1.DingTalkChannelSpec) (*memberRuntimeConfigDingTalkChannel, error) {
+	enabled := false
+	if spec.Enabled != nil {
+		enabled = *spec.Enabled
+	}
+	if !enabled {
+		return &memberRuntimeConfigDingTalkChannel{Enabled: false}, nil
+	}
+
+	clientID := strings.TrimSpace(spec.ClientID)
+	if clientID == "" {
+		return nil, fmt.Errorf("channels.dingtalk.clientId is required when enabled")
+	}
+	clientSecret := strings.TrimSpace(spec.ClientSecret)
+	if clientSecret == "" {
+		return nil, fmt.Errorf("channels.dingtalk.clientSecret is required when enabled")
+	}
+	messageType := strings.TrimSpace(spec.MessageType)
+	if messageType == "" {
+		messageType = "markdown"
+	}
+	if messageType != "markdown" && messageType != "card" {
+		return nil, fmt.Errorf("channels.dingtalk.messageType must be markdown or card")
+	}
+	cardTemplateID := strings.TrimSpace(spec.CardTemplateID)
+	if messageType == "card" && cardTemplateID == "" {
+		return nil, fmt.Errorf("channels.dingtalk.cardTemplateId is required when messageType is card")
+	}
+
+	return &memberRuntimeConfigDingTalkChannel{
+		Enabled:            true,
+		ClientID:           clientID,
+		ClientSecret:       clientSecret,
+		RobotCode:          strings.TrimSpace(spec.RobotCode),
+		FilterThinking:     !spec.ShowThinking,
+		FilterToolMessages: !spec.ShowToolCalls,
+		StreamingEnabled:   spec.StreamingEnabled,
+		MessageType:        messageType,
+		CardTemplateID:     cardTemplateID,
+		CardTemplateKey:    "content",
+		CardAutoLayout:     false,
+	}, nil
+}
+
+func validateRuntimeCredentialContract(spec v1beta1.WorkerSpec) error {
+	if len(spec.CredentialBindings) == 0 {
+		return nil
+	}
+	if spec.AgentIdentity == nil || strings.TrimSpace(spec.AgentIdentity.WorkloadIdentityName) == "" {
+		return fmt.Errorf("agentIdentity.workloadIdentityName is required when credentialBindings are set")
+	}
+	return nil
+}
+
+func runtimeAgentIdentity(spec v1beta1.WorkerSpec) *v1beta1.AgentIdentitySpec {
+	if spec.AgentIdentity == nil {
+		return nil
+	}
+	name := strings.TrimSpace(spec.AgentIdentity.WorkloadIdentityName)
+	if name == "" {
+		return nil
+	}
+	return &v1beta1.AgentIdentitySpec{WorkloadIdentityName: name}
+}
+
+func runtimeAgentIdentityData(spec v1beta1.WorkerSpec, projection RuntimeProjectionConfig) *memberRuntimeConfigAgentIdentityData {
+	if len(spec.CredentialBindings) == 0 {
+		return nil
+	}
+	endpoint := strings.TrimSpace(projection.AgentIdentityDataEndpoint)
+	if endpoint == "" {
+		return nil
+	}
+	return &memberRuntimeConfigAgentIdentityData{Endpoint: endpoint}
+}
+
+func copyCredentialBindings(in []v1beta1.CredentialBinding) []v1beta1.CredentialBinding {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]v1beta1.CredentialBinding, len(in))
+	for i := range in {
+		in[i].DeepCopyInto(&out[i])
+	}
+	return out
+}
+
+func applyRuntimeTeamContext(doc *memberRuntimeConfigDocument, req MemberRuntimeConfigDeployRequest) {
+	if doc == nil {
+		return
+	}
+	if req.TeamName == "" && req.TeamRoomID == "" && req.LeaderRuntimeName == "" && req.LeaderDMRoomID == "" && req.TeamAdminName == "" && req.TeamAdminMatrixID == "" && len(req.TeamMembers) == 0 {
+		return
+	}
+	doc.Team = &memberRuntimeConfigTeam{
+		Name:              req.TeamName,
+		StorageID:         req.TeamName,
+		TeamRoomID:        req.TeamRoomID,
+		LeaderName:        req.LeaderName,
+		LeaderRuntimeName: req.LeaderRuntimeName,
+		LeaderDMRoomID:    req.LeaderDMRoomID,
+		Members:           req.TeamMembers,
+	}
+	if doc.Team.LeaderName == "" {
+		doc.Team.LeaderName = req.LeaderRuntimeName
+	}
+	if req.TeamAdminName != "" || req.TeamAdminMatrixID != "" {
+		doc.Team.Admin = &memberRuntimeConfigTeamAdmin{
+			Name:         req.TeamAdminName,
+			MatrixUserID: req.TeamAdminMatrixID,
+		}
+	}
+	if req.TeamName != "" {
+		doc.Storage.TeamPrefix = "teams/" + req.TeamName
+		doc.Storage.SharedPrefix = "teams/" + req.TeamName + "/shared"
+	}
+}
+
+func (d *Deployer) preserveExistingRuntimeTeamContext(ctx context.Context, runtimeName string, doc *memberRuntimeConfigDocument) {
+	if d.oss == nil || doc == nil {
+		return
+	}
+	existingPayload, err := d.oss.GetObject(ctx, memberRuntimeConfigObjectKey(runtimeName))
+	if err != nil || len(existingPayload) == 0 {
+		return
+	}
+	var existing memberRuntimeConfigDocument
+	if err := yaml.Unmarshal(existingPayload, &existing); err != nil || existing.Team == nil {
+		return
+	}
+	doc.Team = existing.Team
+	if existing.Matrix != nil && existing.Matrix.Transport != nil && backend.UsesMemberRuntimeConfig(doc.Member.Runtime) {
+		if doc.Matrix == nil {
+			doc.Matrix = &memberRuntimeConfigMatrix{}
+		}
+		doc.Matrix.Transport = existing.Matrix.Transport
+	}
+	if existing.Member.Role != "" {
+		doc.Member.Role = existing.Member.Role
+	}
+	if existing.Storage.TeamPrefix != "" {
+		doc.Storage.TeamPrefix = existing.Storage.TeamPrefix
+	}
+	if existing.Storage.SharedPrefix != "" {
+		doc.Storage.SharedPrefix = existing.Storage.SharedPrefix
+	}
+}

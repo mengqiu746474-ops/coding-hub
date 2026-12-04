@@ -1,0 +1,414 @@
+{
+  "schemaVersion": 1,
+  "description": "允许 vendoring 和检查更新的上游组件 allowlist。自动更新默认关闭。",
+  "maxFiles": 50000,
+  "maxBytes": 1073741824,
+  "components": [
+    {
+      "id": "superpowers",
+      "name": "Superpowers",
+      "upstreamUrl": "https://github.com/obra/superpowers.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797",
+      "currentVersion": "v6.3.0",
+      "license": "MIT",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/obra/superpowers/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": true,
+        "submodules": "reject"
+      },
+      "localAdapters": [
+        {
+          "path": "plugins/coding-hub/skills/writing-plans/SKILL.md",
+          "upstreamPaths": [
+            "skills/writing-plans/**"
+          ],
+          "reason": "本地技能改编自上游写作计划流程，并加入文件所有权和验收约束"
+        },
+        {
+          "path": "plugins/coding-hub/skills/dispatching-parallel-agents/SKILL.md",
+          "upstreamPaths": [
+            "skills/dispatching-parallel-agents/**"
+          ],
+          "reason": "本地技能限制递归委派并明确并行文件所有权"
+        },
+        {
+          "path": "plugins/coding-hub/skills/test-driven-development/SKILL.md",
+          "upstreamPaths": [
+            "skills/test-driven-development/**"
+          ],
+          "reason": "本地技能沿用测试先行，但按实际风险决定测试范围"
+        },
+        {
+          "path": "plugins/coding-hub/skills/systematic-debugging/SKILL.md",
+          "upstreamPaths": [
+            "skills/systematic-debugging/**"
+          ],
+          "reason": "本地技能沿用证据驱动定位并加入只读调查边界"
+        },
+        {
+          "path": "plugins/coding-hub/skills/verification-before-completion/SKILL.md",
+          "upstreamPaths": [
+            "skills/verification-before-completion/**"
+          ],
+          "reason": "本地技能要求以实际命令、产物和回读结果报告完成状态"
+        },
+        {
+          "path": "plugins/coding-hub/skills/subagent-driven-development/SKILL.md",
+          "upstreamPaths": [
+            "skills/subagent-driven-development/**"
+          ],
+          "reason": "本地技能改编自上游子代理流程，并禁止递归委派和无边界修改"
+        },
+        {
+          "path": "plugins/coding-hub/skills/executing-plans/SKILL.md",
+          "upstreamPaths": [
+            "skills/executing-plans/**"
+          ],
+          "reason": "本地技能改编自上游计划执行流程，并保留项目约定与现有改动"
+        }
+      ]
+    },
+    {
+      "id": "voltagent-subagents",
+      "name": "VoltAgent Codex Subagents",
+      "upstreamUrl": "https://github.com/VoltAgent/awesome-codex-subagents.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "9abe3279a0aa4ee518381af800ca1062398f5433",
+      "currentVersion": "main@9abe3279",
+      "license": "MIT",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/VoltAgent/awesome-codex-subagents/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": false,
+        "submodules": "reject"
+      },
+      "localAdapters": [
+        {
+          "path": "plugins/coding-hub/templates/agents/manager.toml",
+          "upstreamPaths": [
+            "categories/**",
+            "README*"
+          ],
+          "reason": "本地管理器模板参考上游编排角色，但需保留宿主模型分配和不递归委派约束"
+        },
+        {
+          "path": "plugins/coding-hub/templates/agents/coding_implementer.toml",
+          "upstreamPaths": [
+            "categories/**",
+            "README*"
+          ],
+          "reason": "本地实现角色模板移除固定模型并按项目范围与现有改动约束改编"
+        },
+        {
+          "path": "plugins/coding-hub/templates/agents/coding_investigator.toml",
+          "upstreamPaths": [
+            "categories/**",
+            "README*"
+          ],
+          "reason": "本地调查角色模板采用只读定位和证据边界"
+        },
+        {
+          "path": "plugins/coding-hub/templates/agents/coding_reviewer.toml",
+          "upstreamPaths": [
+            "categories/**",
+            "README*"
+          ],
+          "reason": "本地审查角色模板采用独立核验并禁止修改文件"
+        },
+        {
+          "path": "plugins/coding-hub/templates/agents/visual_planner.toml",
+          "upstreamPaths": [
+            "categories/**",
+            "README*"
+          ],
+          "reason": "本地视觉角色模板要求区分文本方案、真实像素检查和媒体生成能力"
+        },
+        {
+          "path": "plugins/coding-hub/templates/agents/muse_text_delegate.toml",
+          "upstreamPaths": [
+            "categories/**",
+            "README*"
+          ],
+          "reason": "本地 Muse 联络角色模板采用独立任务标识和最小外发范围"
+        }
+      ]
+    },
+    {
+      "id": "ponytail",
+      "name": "Ponytail",
+      "upstreamUrl": "https://github.com/DietrichGebert/ponytail.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10",
+      "currentVersion": "v5.3.3+main@ebd8654",
+      "license": "MIT",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/DietrichGebert/ponytail/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": false,
+        "submodules": "reject"
+      },
+      "localAdapters": [
+        {
+          "path": "skills/task-model-routing/scripts/team-runner.py",
+          "upstreamPaths": [
+            "skills/**",
+            "agents/**",
+            "plugins/**"
+          ],
+          "reason": "团队执行器的 Ponytail 实现与审查规则可能需要随上游取舍调整"
+        },
+        {
+          "path": "skills/coding-team-auto/references/team-plan.md",
+          "upstreamPaths": [
+            "skills/**",
+            "docs/**",
+            "README*"
+          ],
+          "reason": "团队计划规则改编自 Ponytail，需核对上游流程变化"
+        }
+      ]
+    },
+    {
+      "id": "agentteams",
+      "name": "AgentTeams",
+      "upstreamUrl": "https://github.com/agentscope-ai/AgentTeams.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "cc02c2a1d5da436ef2c4266b51b7a8fc19fa046d",
+      "currentVersion": "v1.2.9",
+      "license": "Apache-2.0",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/agentscope-ai/AgentTeams/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": true,
+        "submodules": "explicit-recursive"
+      },
+      "submodules": [
+        {
+          "path": "deepseek-harness",
+          "url": "https://github.com/agentteams-group/agentteams-harness-deepseek.git",
+          "commit": "6f138ff478edb688fc550448a9c5cba127c9332e"
+        },
+        {
+          "path": "hermes",
+          "url": "https://github.com/agentteams-group/agentteams-harness-hermes.git",
+          "commit": "bad72927e0bfc6fb5cfa71f1c468215fcc690d49"
+        },
+        {
+          "path": "openhuman",
+          "url": "https://github.com/agentteams-group/agentteams-harness-openhuman.git",
+          "commit": "a1f1a543060870114ef1059fb7087c77d8747426"
+        },
+        {
+          "path": "qwenpaw",
+          "url": "https://github.com/agentteams-group/agentteams-harness-qwenpaw.git",
+          "commit": "5ff0a7de4f5e09fae0d0fc28f89fa1eafcc3e1e8"
+        },
+        {
+          "path": "worker",
+          "url": "https://github.com/agentteams-group/agentteams-harness-openclaw.git",
+          "commit": "149b8829c0046feec33c62037555c681c7442dde"
+        }
+      ],
+      "localAdapters": [
+        {
+          "path": "skills/task-model-routing/references/agentteams.md",
+          "upstreamPaths": [
+            "docs/**",
+            "README*",
+            "src/**",
+            "packages/**"
+          ],
+          "reason": "本地恢复与 provider 说明依赖 AgentTeams 的接口和任务模型"
+        },
+        {
+          "path": "skills/task-model-routing/assets/agentteams-routing.json",
+          "upstreamPaths": [
+            "src/**",
+            "packages/**"
+          ],
+          "reason": "角色和模型路由需核对上游 AgentTeams 的团队配置变化"
+        },
+        {
+          "path": "plugins/coding-hub/templates/agents/manager.toml",
+          "upstreamPaths": [
+            "docs/**",
+            "README*",
+            "manager/**",
+            "plugins/agentteams-teamharness/**"
+          ],
+          "reason": "本地管理器模板可能受 AgentTeams 的 Manager-Worker 任务与审计接口变化影响"
+        }
+      ]
+    },
+    {
+      "id": "context-mode",
+      "name": "context-mode",
+      "upstreamUrl": "https://github.com/mksglu/context-mode.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "cd8c0d231998b7742e15c8dea9113b6f4471f90f",
+      "currentVersion": "v2.2.4",
+      "license": "Elastic-2.0",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/mksglu/context-mode/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": false,
+        "submodules": "reject"
+      },
+      "localAdapters": [
+        {
+          "path": "plugins/coding-hub/scripts/coding_hub.py",
+          "upstreamPaths": [
+            ".codex-plugin/**",
+            "package.json"
+          ],
+          "reason": "本地组件状态需要同步上游插件 manifest、MCP 默认批准模式和 Node 要求"
+        },
+        {
+          "path": "plugins/coding-hub/docs/context-mode-evaluation.md",
+          "upstreamPaths": [
+            "docs/install/**",
+            "docs/**",
+            "LICENSE",
+            "README*"
+          ],
+          "reason": "安装、Hook 信任、权限和数据边界说明需随上游文档与许可证核对"
+        },
+        {
+          "path": "tests/test_coding_hub_plugin.py",
+          "upstreamPaths": [
+            ".codex-plugin/**",
+            "package.json"
+          ],
+          "reason": "固定版本、 manifest 状态与独立信任边界测试需随上游接口变化"
+        }
+      ]
+    },
+    {
+      "id": "plugin-eval",
+      "name": "Plugin Eval",
+      "upstreamUrl": "https://github.com/openai/plugins.git",
+      "trackRef": "refs/heads/main",
+      "sourceSubpath": "plugins/plugin-eval",
+      "currentCommit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "currentVersion": "0.1.2",
+      "packageVersion": "0.1.0",
+      "license": "MIT",
+      "standaloneLicense": false,
+      "licenseEvidence": {
+        "kind": "manifest",
+        "path": ".codex-plugin/plugin.json",
+        "field": "license",
+        "sha256": "85d30f783ae84848c0d592b2a32dc2b1246e97506ccf3dba26987e380ab13576"
+      },
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/openai/plugins/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": false,
+        "submodules": "reject"
+      },
+      "executionRisks": [
+        "plugin-eval benchmark 会真实运行 codex exec，并产生费用和 .plugin-eval/runs/ 产物；默认不执行。"
+      ],
+      "localAdapters": []
+    },
+    {
+      "id": "compound-engineering",
+      "name": "Compound Engineering",
+      "upstreamUrl": "https://github.com/EveryInc/compound-engineering-plugin.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
+      "currentVersion": "3.40.0",
+      "packageVersion": "3.40.0",
+      "license": "MIT",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/EveryInc/compound-engineering-plugin/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": true,
+        "submodules": "reject"
+      },
+      "localAdapters": []
+    },
+    {
+      "id": "apple-design-skill",
+      "name": "Apple Design Skill",
+      "upstreamUrl": "https://github.com/dickwu/apple-design-skill.git",
+      "trackRef": "refs/heads/main",
+      "currentCommit": "ab027f02f51572fcf494cbc182dd26b888a1d2bd",
+      "currentVersion": "main@ab027f02",
+      "license": "MIT",
+      "licenseFile": "LICENSE",
+      "updatePolicy": "manual",
+      "ignoredCommit": null,
+      "releaseNotesUrl": "https://github.com/dickwu/apple-design-skill/compare/{fromCommit}...{toCommit}",
+      "snapshotPolicy": {
+        "safeSymlinks": false,
+        "submodules": "reject"
+      },
+      "localAdapters": [
+        {
+          "path": "control-center",
+          "upstreamPaths": [
+            "SKILL.md",
+            "references/**"
+          ],
+          "reason": "界面设计和可访问性审查参考；技能资料与控制台实现分别维护"
+        }
+      ],
+      "packageVersion": null,
+      "sourceSubpath": "",
+      "standaloneLicense": true,
+      "licenseEvidence": null,
+      "executionRisks": [],
+      "submodules": [],
+      "lastCheckedAt": "2026-12-03T02:05:36.431Z",
+      "lastRemoteCommit": "ab027f02f51572fcf494cbc182dd26b888a1d2bd",
+      "lastUpdatedAt": "2026-12-03T02:05:36.431Z",
+      "componentType": "skill",
+      "skillName": "apple-design"
+    }
+  ],
+  "optionalIntegrations": [
+    {
+      "id": "context-mode",
+      "name": "context-mode",
+      "kind": "optional-vendored-plugin",
+      "bundled": true,
+      "vendored": true,
+      "registryAllowlisted": true,
+      "upstreamUrl": "https://github.com/mksglu/context-mode.git",
+      "npmPackage": "context-mode@2.2.4",
+      "version": "2.2.4",
+      "gitTag": "v2.2.4",
+      "gitTagObject": "4e748d14c0e284b0b39875ed3466ce6a347fa687",
+      "gitTagCommit": "cd8c0d231998b7742e15c8dea9113b6f4471f90f",
+      "npmIntegrity": "sha512-/1qxpxGH412BjqXIQAFxq6tUs7d2r6l114t88ByezIlB6GhvCncnrdCrtpXO+WSz4ZNuoySUgzZV/genvAJS9g==",
+      "npmShasum": "b6f1d8e2fdffa0e94116b3f6703df7a41cc37920",
+      "npmGitHead": "311f2ee5446a465d731b6d4787fc3877564810b4",
+      "license": "Elastic-2.0",
+      "nodeRequired": ">=24.15.0",
+      "updatePolicy": "manual",
+      "hookTrust": "independent-review-required",
+      "mcpDefaultApproval": "approve",
+      "notes": [
+        "完整 Git tag 源码已固定在 components/upstreams/context-mode/source，进入 components allowlist 并默认手动更新。",
+        "npm 包的 gitHead 与 Git tag 提交不同；离线恢复应优先固定 npm tarball 并核对 SHA256SUMS。",
+        "源码留仓、运行时安装、Hook 信任、MCP 启用和工具自动批准是不同状态，不能互相替代。"
+      ]
+    }
+  ]
+}

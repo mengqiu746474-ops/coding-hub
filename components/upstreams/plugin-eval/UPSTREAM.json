@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "plugin-eval",
+  "name": "Plugin Eval",
+  "upstreamUrl": "https://github.com/openai/plugins.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+  "currentVersion": "0.1.2",
+  "packageVersion": "0.1.0",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T16:30:07.342Z",
+  "lastRemoteCommit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+  "lastUpdatedAt": "2026-12-02T16:30:07.342Z",
+  "vendoredAt": "2026-12-02T16:30:07.342Z",
+  "sourceSubpath": "plugins/plugin-eval",
+  "standaloneLicense": false,
+  "license": "MIT",
+  "licenseFile": null,
+  "licenseSha256": null,
+  "licenseEvidence": {
+    "kind": "manifest",
+    "path": ".codex-plugin/plugin.json",
+    "field": "license",
+    "value": "MIT",
+    "sha256": "85d30f783ae84848c0d592b2a32dc2b1246e97506ccf3dba26987e380ab13576"
+  },
+  "noticeFile": null,
+  "sourceTreeSha256": "9ce0ab3be7ee56c4be1f9adccb8c2656a891c811fa847a4102d33ca0892cf2cd",
+  "sourceFileCount": 72,
+  "sourceBytes": 310540,
+  "executionRisks": [
+    "plugin-eval benchmark 会真实运行 codex exec，并产生费用和 .plugin-eval/runs/ 产物；默认不执行。"
+  ],
+  "updatePolicy": "manual",
+  "submodules": [],
+  "symlinkConversions": [],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "981b02c0c44058b595f3b4180002c3ae3c806d40",
+      "toVersion": "0.1.2",
+      "at": "2026-12-02T16:30:07.342Z",
+      "licenseChanged": false
+    }
+  ]
+}

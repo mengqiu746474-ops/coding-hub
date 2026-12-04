@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "context-mode",
+  "name": "context-mode",
+  "upstreamUrl": "https://github.com/mksglu/context-mode.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "cd8c0d231998b7742e15c8dea9113b6f4471f90f",
+  "currentVersion": "v2.2.4",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T15:29:02.302Z",
+  "lastRemoteCommit": "cd8c0d231998b7742e15c8dea9113b6f4471f90f",
+  "lastUpdatedAt": "2026-12-02T15:29:02.302Z",
+  "vendoredAt": "2026-12-02T15:29:02.302Z",
+  "sourceTreeSha256": "f6b537fff27154405f4d12a65a6e7b909706e6093124da6aeb069ec4b175e536",
+  "sourceFileCount": 880,
+  "sourceBytes": 28628438,
+  "license": "Elastic-2.0",
+  "licenseFile": "LICENSE",
+  "licenseSha256": "92f11a867c41c9e575ccb978ff205ae2011c244a14aa3c576e914e537105caa0",
+  "noticeFile": null,
+  "submodules": [],
+  "symlinkConversions": [],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "cd8c0d231998b7742e15c8dea9113b6f4471f90f",
+      "toVersion": "v2.2.4",
+      "at": "2026-12-02T15:29:02.302Z",
+      "licenseChanged": false
+    }
+  ]
+}

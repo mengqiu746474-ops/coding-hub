@@ -37,7 +37,7 @@ python skills/task-model-routing/scripts/capability-router.py `
   python skills/task-model-routing/scripts/model-router.py --dry-run
   ```
 
-路由器读取当前 `/v1/models`，与本地 catalog 合并，以模型真实存在、上下文窗口、文本/工具/视觉输入和健康状态为硬条件。首选模型消失时自动使用下一候选，并在 `degradation` 中说明原因。单模型 400/403/404/408/429/5xx 或空响应冷却后换候选，网络超时只对当前模型重试一次；HTTP 401 停止换模型并修 provider 认证。`--probe` 只对少量候选发送最小文本请求；成功不等于长上下文、工具或视觉质量已验收。
+路由器读取当前 `/v1/models`，与本地 catalog 及 `custom-models.json` 中已启用的自定义渠道/模型映射合并，以模型真实存在、上下文窗口、文本/工具/视觉输入和健康状态为硬条件。当路由中存在可用自定义 API 时，默认（`auto`）与本地模型一起混合分配任务；未配置可用自定义 API 时默认分配本地模型。可用 `--pool`、`--include-host-native` 与 `custom-models` 子命令管理自定义渠道、Powertools 同步与池拆分；首选模型消失时自动使用下一候选，并在 `degradation` 中说明原因。单模型 400/403/404/408/429/5xx 或空响应冷却后换候选，网络超时只对当前模型重试一次；HTTP 401 停止当前供应商请求并在多供应商间按隔离健康状态切回可用候选或修复认证。`--probe` 只对少量本地网关候选发送最小文本请求；成功不等于长上下文、工具或视觉质量已验收。
 - 选择满足质量和权限要求、总耗时与返工成本合适的执行者。代码、长上下文或视觉侧重应来自实际结果或可信资料，不能仅看名称。需要角色细分、Muse 和失败处理时读 [routing.md](references/routing.md)。
 
 ## 分配与执行

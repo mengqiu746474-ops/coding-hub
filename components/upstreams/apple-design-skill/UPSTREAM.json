@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "apple-design-skill",
+  "currentCommit": "ab027f02f51572fcf494cbc182dd26b888a1d2bd",
+  "currentVersion": "main@ab027f02",
+  "packageVersion": null,
+  "sourceSubpath": "",
+  "standaloneLicense": true,
+  "licenseEvidence": null,
+  "executionRisks": [],
+  "previousVersion": null,
+  "history": [
+    {
+      "action": "update",
+      "fromCommit": null,
+      "toCommit": "ab027f02f51572fcf494cbc182dd26b888a1d2bd",
+      "toVersion": "main@ab027f02",
+      "at": "2026-12-03T02:05:36.431Z",
+      "licenseChanged": false
+    }
+  ],
+  "name": "Apple Design Skill",
+  "upstreamUrl": "https://github.com/dickwu/apple-design-skill.git",
+  "trackRef": "refs/heads/main",
+  "lastCheckedAt": "2026-12-03T02:05:36.431Z",
+  "lastRemoteCommit": "ab027f02f51572fcf494cbc182dd26b888a1d2bd",
+  "lastUpdatedAt": "2026-12-03T02:05:36.431Z",
+  "vendoredAt": "2026-12-03T02:05:36.431Z",
+  "sourceTreeSha256": "8ebfeba0751cce3f685aebd694fd1ece3a42d4b281dd24cc3a64e50f705235d5",
+  "sourceFileCount": 137,
+  "sourceBytes": 1300156,
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "licenseSha256": "fc2939ee8b76076ceef457e81ad18b917a2d5bfa57b5fb0c7895b55663ddbda2",
+  "noticeFile": null,
+  "noticeSha256": null,
+  "submodules": [],
+  "symlinkConversions": []
+}

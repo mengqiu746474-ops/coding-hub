@@ -1,0 +1,8 @@
+{
+  "name": "coding-hub",
+  "version": "0.8.0",
+  "description": "Multi-host Coding Hub plugin: unified team orchestration, offline model routing, telemetry, and role agents across Antigravity, Codex, Claude Code, and WorkBuddy.",
+  "skills": "./skills/",
+  "agents": "./agents/",
+  "hooks": "./hooks/hooks.json"
+}

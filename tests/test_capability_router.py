@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,6 +32,15 @@ class FakeMxbridge:
 
 
 class CapabilityRouterTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        temporary = Path(directory.name)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CODING_HUB_STATE_DIR": str(temporary / "runtime"),
+            "CODEX_HOME": str(temporary / "codex"),
+        }))
+
     def test_media_dry_run_selects_muse_without_calling_teams(self):
         with mock.patch.object(router, "teams_route") as teams:
             result = router.route_document(

@@ -58,13 +58,14 @@
     },
     {
       "id": "coding_implementer",
-      "label": "主力编码 Worker",
-      "responsibility": "在明确文件范围内实现、运行相称检查并报告实际结果。",
+      "label": "复杂编码 Worker",
+      "responsibility": "实现跨文件、复杂或返工成本较高的变更，运行相称检查并报告实际结果。",
       "minimumContext": 100000,
       "requireText": true,
       "requireTools": true,
       "requireImageInput": false,
       "preferredModels": [
+        "gpt-6.2-astra",
         "gpt-6.2-sol",
         "deepseek-v4-pro",
         "kimi-k3.1-pro",

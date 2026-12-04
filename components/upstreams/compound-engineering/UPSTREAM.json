@@ -1,0 +1,129 @@
+{
+  "schemaVersion": 1,
+  "id": "compound-engineering",
+  "name": "Compound Engineering",
+  "upstreamUrl": "https://github.com/EveryInc/compound-engineering-plugin.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
+  "currentVersion": "3.40.0",
+  "packageVersion": "3.40.0",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T16:41:56.151Z",
+  "lastRemoteCommit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
+  "lastUpdatedAt": "2026-12-02T16:41:56.151Z",
+  "vendoredAt": "2026-12-02T16:41:56.151Z",
+  "sourceTreeSha256": "45343c13aaca6a0ac1c66e2d6c4ac3a4c441aba658305a85370be709af1de010",
+  "sourceFileCount": 2255,
+  "sourceBytes": 20245472,
+  "license": "MIT",
+  "standaloneLicense": true,
+  "licenseFile": "LICENSE",
+  "licenseSha256": "61d89de7646effdaba2d0a4ab7bd0eba60b4094b83efe5bc73c7940e43e93fc6",
+  "licenseEvidence": null,
+  "noticeFile": null,
+  "updatePolicy": "manual",
+  "submodules": [],
+  "symlinkConversions": [
+    {
+      "path": ".agy/assets",
+      "gitMode": "120000",
+      "target": "../assets",
+      "resolvedPath": "assets",
+      "storage": "regular-file",
+      "sha256": "308a7dbc1de82b5cd903a95dc78cebc06288165e6e9eea4740e89878b8ee38d8"
+    },
+    {
+      "path": ".agy/plugin.json",
+      "gitMode": "120000",
+      "target": "../.antigravity-plugin/plugin.json",
+      "resolvedPath": ".antigravity-plugin/plugin.json",
+      "storage": "regular-file",
+      "sha256": "cb04407ceeb8bbeb351ba30fd9c3ac5f5fb9b10a2eb14427f4988e7c678f57cd"
+    },
+    {
+      "path": ".agy/skills",
+      "gitMode": "120000",
+      "target": "../skills",
+      "resolvedPath": "skills",
+      "storage": "regular-file",
+      "sha256": "c1aefaccb300698f4b7ae764e1fa857f93c0609ba47b078e4806d926f289c23b"
+    },
+    {
+      "path": ".claude/skills",
+      "gitMode": "120000",
+      "target": "../.agents/skills",
+      "resolvedPath": ".agents/skills",
+      "storage": "regular-file",
+      "sha256": "3c74c93317f015d16370349a76529b6f8332c808bdd589e7640eeba6a1b1b874"
+    },
+    {
+      "path": "CLAUDE.md",
+      "gitMode": "120000",
+      "target": "AGENTS.md",
+      "resolvedPath": "AGENTS.md",
+      "storage": "regular-file",
+      "sha256": "a54ff182c7e8acf56acfd6e4b9c3ff41e2c41a31c9b211b2deb9df75d9a478f9"
+    },
+    {
+      "path": "site/_guides",
+      "gitMode": "120000",
+      "target": "../docs/guides",
+      "resolvedPath": "docs/guides",
+      "storage": "regular-file",
+      "sha256": "75c4c9fb74846482dbe70f9ece03bfb9aa5fb213bbd518a4220a58a82e555ff1"
+    },
+    {
+      "path": "site/assets",
+      "gitMode": "120000",
+      "target": "../assets",
+      "resolvedPath": "assets",
+      "storage": "regular-file",
+      "sha256": "308a7dbc1de82b5cd903a95dc78cebc06288165e6e9eea4740e89878b8ee38d8"
+    },
+    {
+      "path": "site/install.md",
+      "gitMode": "120000",
+      "target": "../README.md",
+      "resolvedPath": "README.md",
+      "storage": "regular-file",
+      "sha256": "dbcc210d7f4962499db6d4cfa18658e26d05ee700c962a811cac911f095e22fd"
+    },
+    {
+      "path": "site/upgrading.md",
+      "gitMode": "120000",
+      "target": "../docs/install/upgrading.md",
+      "resolvedPath": "docs/install/upgrading.md",
+      "storage": "regular-file",
+      "sha256": "fb11d7c346cd08c37c9cc9309770cf9c215c921a3150cf21e35103f77aa0a372"
+    }
+  ],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
+      "toVersion": "3.40.0",
+      "at": "2026-12-02T16:41:56.151Z",
+      "licenseChanged": false
+    }
+  ],
+  "vendorAudit": {
+    "commit": "2346bcd68bb2958fc6404e894ecf1f98ceb44e45",
+    "sourceGitTree": "1a0f7609377b77c302ca677f3348451751fa5ad1",
+    "manifestFile": ".codex-plugin/plugin.json",
+    "manifestVersion": "3.40.0",
+    "manifestSha256": "a61060293bb9aab1bd0747d043ce8806f4b7d994cd973408f69247c51d36794e",
+    "skillCount": 38,
+    "manifestDeclaresHooks": false,
+    "manifestDeclaresMcp": false,
+    "gitFileModeCounts": {
+      "100644": 2185,
+      "100755": 61,
+      "120000": 9
+    },
+    "sourceVerification": {
+      "method": "git ls-tree + cat-file: every tracked path and blob checked against fixed commit; safe symlink target bytes stored as regular files",
+      "verifiedBlobCount": 2255
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "ponytail",
+  "name": "Ponytail",
+  "upstreamUrl": "https://github.com/DietrichGebert/ponytail.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10",
+  "currentVersion": "v5.3.3+main@ebd8654",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T14:31:12.242Z",
+  "lastRemoteCommit": "ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10",
+  "lastUpdatedAt": "2026-12-02T14:31:12.242Z",
+  "vendoredAt": "2026-12-02T14:31:12.242Z",
+  "sourceTreeSha256": "97b2d21708448e66b5650e28a574dca62f4ed651e6a1a194d4ce97845f8aceeb",
+  "sourceFileCount": 219,
+  "sourceBytes": 12337741,
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "licenseSha256": "f1af4301bd3b85026965f9f1cfa101b9bfd73a75c6b92f7a2a72bab5768abd36",
+  "noticeFile": null,
+  "submodules": [],
+  "symlinkConversions": [],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "ebd8654c2c627f721eb8f9c0d1bd4090a29f9e10",
+      "toVersion": "v5.3.3+main@ebd8654",
+      "at": "2026-12-02T14:31:12.242Z",
+      "licenseChanged": false
+    }
+  ]
+}

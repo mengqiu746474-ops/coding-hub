@@ -67,6 +67,9 @@ class MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         if failure == "empty":
             self.send_json(200, {})
             return
+        if failure == "partial":
+            self.send_json(200, {"status": "failed", "output_text": "partial answer"})
+            return
         self.send_json(
             200,
             {
@@ -237,22 +240,19 @@ class RouterProcessTests(unittest.TestCase):
         health = json.loads(health_path.read_text(encoding="utf-8"))
         return result, checkpoint, health
 
-    def test_cli_process_fails_over_after_http_and_empty_failures(self):
+    def test_cli_process_fails_over_after_http_and_invalid_responses(self):
         cases = (
             (429, "failed", "rate_limited"),
             (503, "failed", "unavailable"),
-            ("empty", "invalid_response", "incompatible"),
+            ("empty", "invalid_response", "unavailable"),
+            ("partial", "invalid_response", "unavailable"),
         )
         for failure, outcome, expected_health in cases:
             with self.subTest(failure=failure):
                 with tempfile.TemporaryDirectory() as temporary:
                     temporary_path = Path(temporary).resolve()
                     server = self.start_server([failure])
-                    suffix = (
-                        f"cli-{failure}"
-                        if isinstance(failure, int)
-                        else "cli-empty"
-                    )
+                    suffix = f"cli-{failure}"
                     result, checkpoint, health = self.run_router(
                         server, temporary_path, suffix
                     )

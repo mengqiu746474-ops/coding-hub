@@ -4,6 +4,7 @@ backups/
 audit/*
 !audit/model-library-audit.md
 !audit/routing-before-library-audit.md
+control-center/runtime-location.json
 
 # Caches and generated files
 **/__pycache__/
@@ -18,6 +19,10 @@ $null
 *.log
 *.tmp
 *.bak
+.tmp-component-inspect/
+.taste-skill/
+inspect_repo.py
+Open-CodingHub-Preview.url
 
 # Secrets and machine-local overrides
 .env

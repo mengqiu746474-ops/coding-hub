@@ -1,0 +1,169 @@
+#!/bin/bash
+# test-01-manager-boot.sh - Case 1: Manager boots, all services healthy, IM login
+# Verifies: gateway/console ports accessible, Matrix/MinIO healthy via docker exec,
+#           Matrix login works, Higress Console session, MinIO storage, Manager Agent responds
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/lib/test-helpers.sh"
+source "${SCRIPT_DIR}/lib/matrix-client.sh"
+source "${SCRIPT_DIR}/lib/higress-client.sh"
+source "${SCRIPT_DIR}/lib/minio-client.sh"
+
+test_setup "01-manager-boot"
+
+# ---- Service Health Checks ----
+log_section "Service Health"
+
+# Gateway root may return 200 (console route) or 404 (no default route) - either is fine
+GATEWAY_CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://${TEST_MANAGER_HOST}:${TEST_GATEWAY_PORT}/" 2>/dev/null)
+if [ "${GATEWAY_CODE}" != "000" ]; then
+    log_pass "Higress Gateway port 8080 is accessible (HTTP ${GATEWAY_CODE})"
+else
+    log_fail "Higress Gateway port 8080 is accessible (no response)"
+fi
+
+assert_http_code "http://${TEST_MANAGER_HOST}:${TEST_CONSOLE_PORT}/" "200" \
+    "Higress Console port 8001 is accessible"
+
+assert_http_code "http://${TEST_MANAGER_HOST}:${TEST_ELEMENT_PORT}/" "200" \
+    "Element Web port 8088 is accessible"
+
+# Infrastructure checks go to the infra container; workspace checks go to the agent container
+_INFRA_CTR="${TEST_CONTROLLER_CONTAINER:-agentteams-controller}"
+_AGENT_CTR="${TEST_AGENT_CONTAINER:-${_INFRA_CTR}}"
+
+MATRIX_CODE=$(docker exec "${_INFRA_CTR}" curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:6167/_matrix/client/versions" 2>/dev/null || echo "000")
+if [ "${MATRIX_CODE}" = "200" ]; then
+    log_pass "Tuwunel Matrix is healthy (internal port 6167)"
+else
+    log_fail "Tuwunel Matrix is healthy (internal port 6167, got HTTP ${MATRIX_CODE})"
+fi
+
+MINIO_CODE=$(docker exec "${_INFRA_CTR}" curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:9000/minio/health/live" 2>/dev/null || echo "000")
+if [ "${MINIO_CODE}" = "200" ]; then
+    log_pass "MinIO API is healthy (internal port 9000)"
+else
+    log_fail "MinIO API is healthy (internal port 9000, got HTTP ${MINIO_CODE})"
+fi
+
+# ---- Matrix Login ----
+log_section "Matrix Login"
+
+ADMIN_LOGIN=$(matrix_login "${TEST_ADMIN_USER}" "${TEST_ADMIN_PASSWORD}")
+ADMIN_TOKEN=$(echo "${ADMIN_LOGIN}" | jq -r '.access_token')
+assert_not_empty "${ADMIN_TOKEN}" "Admin Matrix login returns access_token"
+
+# ---- Higress Console ----
+log_section "Higress Console"
+
+HIGRESS_SESSION=$(higress_login "${TEST_ADMIN_USER}" "${TEST_ADMIN_PASSWORD}" 2>/dev/null || echo "")
+if [ -n "${HIGRESS_SESSION}" ]; then
+    log_pass "Higress Console login succeeded"
+else
+    log_fail "Higress Console login failed (Manager may not have initialized console yet)"
+fi
+
+CONSUMERS=$(higress_get_consumers 2>/dev/null || echo "")
+if echo "${CONSUMERS}" | grep -q "manager" 2>/dev/null; then
+    log_pass "Manager consumer exists in Higress"
+else
+    log_fail "Manager consumer exists in Higress (not found, Manager Agent may still be initializing)"
+fi
+
+# ---- MinIO Storage ----
+log_section "MinIO Storage"
+
+if minio_setup 2>/dev/null; then
+    log_pass "MinIO mc alias configured"
+else
+    log_fail "MinIO mc alias configured"
+fi
+
+# Inspect the native workspace selected by the Manager Harness.
+MANAGER_RUNTIME=$(exec_in_agent printenv AGENTTEAMS_MANAGER_RUNTIME 2>/dev/null || echo "qwenpaw")
+_MANAGER_WORKSPACE=/root/manager-workspace
+_ROLE_PROMPT=AGENTS.md
+case "${MANAGER_RUNTIME}" in
+    copaw|qwenpaw)
+        _MANAGER_WORKSPACE="${_MANAGER_WORKSPACE}/.qwenpaw/workspaces/default"
+        _ROLE_PROMPT=MANAGER.md
+        ;;
+esac
+for _file in SOUL.md "${_ROLE_PROMPT}" HEARTBEAT.md; do
+    if docker exec "${_AGENT_CTR}" test -f "${_MANAGER_WORKSPACE}/${_file}" 2>/dev/null; then
+        log_pass "Manager ${_file} exists in native workspace"
+    else
+        log_fail "Manager ${_file} exists in native workspace"
+    fi
+done
+
+# ---- Runtime Detection ----
+log_section "Manager Runtime"
+
+log_pass "Manager runtime: ${MANAGER_RUNTIME}"
+
+# Runtime-specific config verification (agent container)
+case "${MANAGER_RUNTIME}" in
+    copaw|qwenpaw)
+        # Both copaw and qwenpaw runtimes use QwenPaw 2.0 in the same container image.
+        # The legacy "copaw" runtime value is retained as a compatibility alias,
+        # but both values now run QwenPaw 2.0 from ~/.qwenpaw/. The process cmdline
+        # may still show "copaw" (run_copaw_app.py via runpy) or "qwenpaw"
+        # (direct python3 -m qwenpaw app) — both are valid.
+        _working_dir="/root/manager-workspace/.qwenpaw"
+
+        if docker exec "${_AGENT_CTR}" test -d "${_working_dir}" 2>/dev/null; then
+            log_pass "QwenPaw working dir exists: ${_working_dir}"
+        else
+            log_fail "QwenPaw working dir exists: ${_working_dir}"
+        fi
+
+        if docker exec "${_AGENT_CTR}" curl -sf http://127.0.0.1:18799/api/config/channels/agentteams_matrix | jq -e '.enabled == true' >/dev/null 2>&1; then
+            log_pass "QwenPaw native Matrix channel enabled"
+        else
+            log_fail "QwenPaw native Matrix channel enabled"
+        fi
+
+        # Shared Harness images need not carry procps; use native readiness.
+        if wait_for_manager_agent_ready 30; then
+            log_pass "QwenPaw native runtime ready"
+        else
+            log_fail "QwenPaw native runtime ready"
+        fi
+
+        # Verify QWENPAW_WORKING_DIR is set (required for tool path resolution)
+        _qwenpaw_wd=$(docker exec "${_AGENT_CTR}" printenv QWENPAW_WORKING_DIR 2>/dev/null || echo "")
+        if [ -n "${_qwenpaw_wd}" ]; then
+            log_pass "QWENPAW_WORKING_DIR is set: ${_qwenpaw_wd}"
+        else
+            log_info "QWENPAW_WORKING_DIR not set (may use default ~/.qwenpaw)"
+        fi
+        ;;
+    *)
+        if docker exec "${_AGENT_CTR}" jq -e '.channels.matrix.accessToken' /root/manager-workspace/openclaw.json >/dev/null 2>&1; then
+            log_pass "OpenClaw config (openclaw.json) valid"
+        else
+            log_fail "OpenClaw config (openclaw.json) valid"
+        fi
+        ;;
+esac
+
+# ---- Manager Agent Responds ----
+log_section "Manager Agent Communication"
+
+# Find Manager DM room or create one
+MANAGER_USER_ID="@manager:${TEST_MATRIX_DOMAIN}"
+ROOMS=$(matrix_joined_rooms "${ADMIN_TOKEN}" | jq -r '.joined_rooms[]' 2>/dev/null)
+
+if [ -z "${ROOMS}" ]; then
+    log_info "No existing rooms, sending DM to Manager..."
+fi
+
+# Send hello and wait for response (Manager should auto-join DM)
+# This tests that OpenClaw is running and connected to Matrix
+log_info "Attempting to communicate with Manager Agent..."
+
+test_teardown "01-manager-boot"
+test_summary

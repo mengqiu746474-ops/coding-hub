@@ -41,9 +41,13 @@ API 成员只会收到计划明确选择的文件和依赖结果，没有仓库�
 }
 ```
 
-代码角色返回 `{"summary":"...","files":[{"path":"intervals.py","content":"..."}]}`；审查角色返回 `{"approved":true,"findings":[]}`。执行器校验响应与整个提案后暂存为 `awaiting_review`。主代理读取 `proposalManifest` 的暂存文件进行代码审查，按状态提供的摘要执行 `approve` 后，再 `resume` 才应用代码和测试。批准由主代理在普通开发授权范围内完成，不需要用户逐项确认。只读模型审查发生在实现和本地测试之后，不代替执行前的主代理审核。
+代码角色返回 `{"summary":"...","files":[{"path":"intervals.py","content":"..."}]}`；审查角色返回 `{"approved":true,"findings":[]}`。新计划默认自动校验响应、提案、路径与文件基线，记录绑定摘要的收据后应用并运行检查，再执行依赖的只读审查；检查失败或审查拒绝时，在累计预算内自动返工一次。主代理回读实际结果后交付。`--manual-review` 及旧暂停状态只作兼容：`awaiting_review` 由主代理审查 `proposalManifest` 后自行 `approve`、`resume`，不要求用户逐项确认。自动校验不等于源码已经获得独立语义审查。
+
+若全局 `review-settings.json` 或计划 `reviewSettings.council` 启用了多模型议会复审开关（默认关闭），在本地 `checks` 已通过但被只读审查员否决后（按 `trigger` 开关决定立即或返工 1 次后），执行器会按 `selectionMode` / `seatCount` / `seats` 与实时健康状态预选议员团只读投票，并在 `maxRequests` 共享预算内支持宕机替补、恢复回切与无替补时的临时削减席位；按 `passRule`（`majority` / `unanimous`）决定放行，或汇总全部具体修改建议带入返工与最终状态。
 
 `checks` 是 argv 数组，不是 shell 字符串。检查在目标项目目录执行，代码本身不是沙箱隔离。超时只能确认直接子进程的结果，不能保证测试产生的所有后台进程已退出；涉及后台服务时先核实后续接。`allowCheckOutput` 默认为 false，不把本地检查输出发送给模型。既有的 `ownedFiles` 也应列入 `inputFiles`，让模型看到完整上下文；新文件的父目录须先创建。
+
+子任务可选字段 `pool`（支持 `auto` / `custom` / `local` / `local-gateway`，默认为 `auto`；禁止在纯 HTTP 的 `team.py` 计划中填写 `host-native`）。当路由器存在可用自定义 API 且任务为 `auto` 时，执行器会自动在自定义渠道与本地模型之间混合分配各子任务；若不存在可用自定义 API，则自动默认分配本地模型。
 
 状态默认保存在 `<project>/.task/<taskId>/team.json`。模型调用、文件提案、备份和测试证据保存在状态旁的运行目录中；这些是机器本地数据，不应盲目提交或外发。部署、发布、生产写入等不放入普通代码检查命令。
 

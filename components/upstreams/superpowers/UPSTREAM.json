@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "superpowers",
+  "name": "Superpowers",
+  "upstreamUrl": "https://github.com/obra/superpowers.git",
+  "trackRef": "refs/heads/main",
+  "currentCommit": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797",
+  "currentVersion": "v6.3.0",
+  "previousVersion": null,
+  "lastCheckedAt": "2026-12-02T14:31:12.242Z",
+  "lastRemoteCommit": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797",
+  "lastUpdatedAt": "2026-12-02T14:31:12.242Z",
+  "vendoredAt": "2026-12-02T14:31:12.242Z",
+  "sourceTreeSha256": "4a100875c2193551d1c14a0bf652722c61e7afed004d6e0b9bb459ca7aca71d5",
+  "sourceFileCount": 195,
+  "sourceBytes": 1722640,
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "licenseSha256": "0da33ed814ee87e72db078f489c4447af72f13d9f25d9e17476f32efd77705fc",
+  "noticeFile": null,
+  "submodules": [],
+  "symlinkConversions": [
+    {
+      "path": "AGENTS.md",
+      "gitMode": "120000",
+      "target": "CLAUDE.md",
+      "resolvedPath": "CLAUDE.md",
+      "storage": "regular-file",
+      "sha256": "6ebdb617a8104a7756d0cf36578ab01103dc9f07e4dc6feb751296b9c402faf7"
+    }
+  ],
+  "history": [
+    {
+      "action": "vendor",
+      "fromCommit": null,
+      "toCommit": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797",
+      "toVersion": "v6.3.0",
+      "at": "2026-12-02T14:31:12.242Z",
+      "licenseChanged": false
+    }
+  ]
+}
