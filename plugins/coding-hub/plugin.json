@@ -1,8 +1,8 @@
 {
   "name": "coding-hub",
-  "displayName": "Coding Hub (编程综合体)",
+  "displayName": "任务路由 (Coding Hub)",
   "version": "0.8.1",
-  "description": "多平台兼容的编程综合体统一运行控制台插件：支持自定义模型与 Powertools 同步、自定义 API 与本地模型混合分流、自动团队、离线模型路由及 Sidecar 侧栏实时面板。",
+  "description": "多平台兼容的任务路由统一运行控制台插件：支持自定义 API 连接测试与上游模型同步、Powertools 同步、多池额度感知分流、90 秒静默预警、自动团队及 Sidecar 侧栏实时面板。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "查看当前自定义模型池与 Powertools 同步状态，并预览角色混合路由",

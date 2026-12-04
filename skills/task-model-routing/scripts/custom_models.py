@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -17,6 +18,8 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import host_models
+import pool_quota
 import review_settings
 
 
@@ -48,44 +51,7 @@ DEFAULT_BASE_URLS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
 }
 
-HOST_NATIVE_MODELS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "host-native/pro",
-        "displayName": "宿主原生旗舰 (Pro)",
-        "contextWindow": 1000000,
-        "maxContextWindow": 1000000,
-        "maxOutputTokens": 65536,
-        "inputModalities": ("text", "image"),
-        "outputModalities": ("text",),
-        "supportsTools": True,
-        "reasoningLevels": ("low", "medium", "high", "xhigh"),
-        "hostSubagentModel": "pro",
-    },
-    {
-        "id": "host-native/flash",
-        "displayName": "宿主原生快速 (Flash)",
-        "contextWindow": 500000,
-        "maxContextWindow": 500000,
-        "maxOutputTokens": 32768,
-        "inputModalities": ("text", "image"),
-        "outputModalities": ("text",),
-        "supportsTools": True,
-        "reasoningLevels": ("low", "medium", "high"),
-        "hostSubagentModel": "flash",
-    },
-    {
-        "id": "host-native/flash_lite",
-        "displayName": "宿主原生轻量 (Flash Lite)",
-        "contextWindow": 256000,
-        "maxContextWindow": 256000,
-        "maxOutputTokens": 16384,
-        "inputModalities": ("text",),
-        "outputModalities": ("text",),
-        "supportsTools": True,
-        "reasoningLevels": ("low", "medium"),
-        "hostSubagentModel": "flash_lite",
-    },
-)
+HOST_NATIVE_MODELS: tuple[dict[str, Any], ...] = host_models.ANTIGRAVITY_MODELS
 
 
 def default_split_policy() -> dict[str, Any]:
@@ -313,9 +279,10 @@ def validate_provider(raw: Any) -> dict[str, Any]:
         pt_id = validate_provider_id(raw.get("powertoolsProviderId") or pid)
     token_env = validate_token_env(raw.get("tokenEnv"))
     has_api_key = bool(raw.get("hasApiKey")) if source == "powertools" else bool(token_env)
-    enabled = True if raw.get("enabled") is None else bool(raw.get("enabled"))
-    if type(raw.get("enabled", True)) is not bool:
+    raw_enabled = raw.get("enabled")
+    if raw_enabled is not None and type(raw_enabled) is not bool:
         raise ValueError("enabled 必须是布尔值")
+    enabled = True if raw_enabled is None else raw_enabled
     models = _validate_models_list(raw.get("models"))
     mapping = validate_model_mapping(raw.get("modelMapping"))
     # Include mapped aliases and targets safely in meta lookup
@@ -609,10 +576,23 @@ def sync_powertools(root: Path, *, powertools_path: Path | None = None) -> tuple
         for p in current["providers"]
         if p.get("source") == "powertools"
     }
-    manual = [p for p in current["providers"] if p.get("source") != "powertools"]
+    incoming_folded = {
+        str(p.get("id") or "").casefold(): p.get("powertoolsProviderId") or p.get("id")
+        for p in pt_info["providers"]
+    }
+    manual: list[dict[str, Any]] = []
+    manual_collided: dict[str, dict[str, Any]] = {}
+    for p in current["providers"]:
+        if p.get("source") == "powertools":
+            continue
+        folded = str(p.get("id") or "").casefold()
+        if folded in incoming_folded:
+            manual_collided[incoming_folded[folded]] = p
+        else:
+            manual.append(p)
     synced: list[dict[str, Any]] = []
     for incoming in pt_info["providers"]:
-        prev = existing_by_pt.get(incoming["powertoolsProviderId"])
+        prev = existing_by_pt.get(incoming["powertoolsProviderId"]) or manual_collided.get(incoming["powertoolsProviderId"])
         merged = dict(incoming)
         if prev is not None:
             merged["enabled"] = prev.get("enabled", True)
@@ -630,9 +610,21 @@ def sync_powertools(root: Path, *, powertools_path: Path | None = None) -> tuple
             merged["modelMeta"] = merged_meta
         synced.append(merged)
 
+    renamed_pids = {
+        str(prev.get("id")).casefold(): next_id
+        for next_id, prev in manual_collided.items()
+        if prev.get("id")
+    }
+    next_custom_models = [
+        {**cm, "providerId": renamed_pids[str(cm.get("providerId") or "").casefold()]}
+        if isinstance(cm, dict) and str(cm.get("providerId") or "").casefold() in renamed_pids
+        else cm
+        for cm in (current.get("customModels") or [])
+    ]
     next_payload = {
         **current,
         "providers": [*manual, *synced][:MAX_PROVIDERS],
+        "customModels": next_custom_models,
     }
     saved = save_store(root, next_payload)
     return saved, {
@@ -662,7 +654,14 @@ def resolve_provider_secret(
     return None
 
 
-def build_host_native_entries() -> list[dict[str, Any]]:
+def build_host_native_entries(
+    *,
+    state_dir: Path | None = None,
+    include_external_hosts: bool | None = None,
+) -> list[dict[str, Any]]:
+    use_external = (state_dir is not None) if include_external_hosts is None else include_external_hosts
+    if use_external:
+        return [dict(item) for item in host_models.discover_active(state_dir=state_dir)["models"]]
     return [dict(item) for item in HOST_NATIVE_MODELS]
 
 
@@ -792,6 +791,29 @@ def pools_summary(models_map: dict[str, Any], store: dict[str, Any]) -> dict[str
             "executionTransport": transport,
             "availability": getattr(model, "availability", "unknown"),
         }
+        display_name = getattr(model, "specialty", None) or None
+        if channel == "host-native":
+            inferred_host = getattr(model, "host", None)
+            if not inferred_host:
+                for candidate_host in host_models.SUPPORTED_HOSTS:
+                    if name.startswith(f"host-native/{candidate_host}/"):
+                        inferred_host = candidate_host
+                        break
+            inferred_host = inferred_host or "antigravity"
+            row["host"] = inferred_host
+            row["hostName"] = getattr(model, "host_name", None) or host_models.HOST_LABELS.get(inferred_host, inferred_host)
+            row["hostShortLabel"] = host_models.HOST_SHORT_LABELS.get(inferred_host, row["hostName"])
+            if getattr(model, "model_source", None):
+                row["modelSource"] = model.model_source
+            meta = next((item for item in HOST_NATIVE_MODELS if item["id"] == name), None)
+            if meta:
+                row["displayName"] = meta["displayName"]
+                row["hostQuotaGroups"] = list(meta.get("hostQuotaGroups") or ())
+                row["clientModels"] = list(meta.get("clientModels") or ())
+            elif display_name:
+                row["displayName"] = display_name
+        elif display_name:
+            row["displayName"] = display_name
         if channel == "host-native" or transport == "host-subagent":
             host_native_items.append(row)
         elif pool == "custom":
@@ -819,6 +841,9 @@ def document(
     error: str | None = None,
     models_map: dict[str, Any] | None = None,
     powertools_path: Path | None = None,
+    quota_summary: dict[str, Any] | None = None,
+    catalog_info: dict[str, Any] | None = None,
+    host_models_doc: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if store is None:
         store, read_err = read_store(root)
@@ -827,15 +852,23 @@ def document(
     if models_map is None:
         models_map = {}
     summary = pools_summary(models_map, store)
-    return {
+    if host_models_doc is None:
+        host_models_doc = host_models.discover_active(state_dir=root)
+    doc: dict[str, Any] = {
         "store": store,
         "powertools": pt,
         "pools": summary,
+        "hostModels": host_models_doc,
         "roles": list(KNOWN_ROLES),
         "protocols": list(SUPPORTED_PROTOCOLS),
         "poolChoices": list(POOL_CHOICES),
         "error": error,
     }
+    if quota_summary is not None:
+        doc["quotaSummary"] = quota_summary
+    if catalog_info is not None:
+        doc["catalogInfo"] = catalog_info
+    return doc
 
 
 def _extract_openai_chat_text(payload: Any) -> tuple[str | None, str | None]:
@@ -906,27 +939,136 @@ def _extract_gemini_text(payload: Any) -> tuple[str | None, str | None]:
     return (joined, None) if joined else (None, "empty_output")
 
 
-def _post_json(
+def _mask_secret_text(text: str, secret: str | None, router_module: Any) -> str:
+    redacted = router_module.redact_text(str(text or ""))
+    redacted = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<email>", redacted)
+    if isinstance(secret, str) and len(secret) >= 4 and secret in redacted:
+        redacted = redacted.replace(secret, "<redacted>")
+    return redacted
+
+
+def _extract_safe_error_detail(err_text: str, secret: str | None, router_module: Any) -> str | None:
+    """Extract a bounded, sanitized upstream error message from a JSON error body."""
+    if not err_text:
+        return None
+    raw_detail = ""
+    try:
+        parsed = json.loads(err_text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            raw_detail = str(err_obj.get("message") or err_obj.get("detail") or "").strip()
+        elif isinstance(err_obj, str):
+            raw_detail = err_obj.strip()
+        if not raw_detail:
+            raw_detail = str(parsed.get("message") or parsed.get("detail") or "").strip()
+    if not raw_detail:
+        return None
+    cleaned = CONTROL_RE.sub(" ", raw_detail)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _mask_secret_text(cleaned, secret, router_module)
+    if len(cleaned) > 180:
+        cleaned = cleaned[:177].rstrip() + "..."
+    return cleaned or None
+
+
+def _pick_probe_candidates(models: list[str], *, limit: int = 4) -> list[str]:
+    """Choose prioritized text/chat probe candidates, skipping non-chat/preview models first."""
+    if not models:
+        return []
+    skip_tokens = ("image", "embedding", "whisper", "tts", "moderation", "rerank", "audio", "codex-auto-review")
+    preferred_prefixes = ("gpt-", "codex", "claude-", "gemini-", "deepseek-", "kimi-", "glm-", "qwen-")
+
+    def family_bucket(mid: str) -> int:
+        low = mid.lower()
+        for idx, prefix in enumerate(preferred_prefixes):
+            if low.startswith(prefix) or (prefix == "codex" and "codex" in low):
+                return idx
+        return len(preferred_prefixes)
+
+    eligible = [m for m in models if not any(tok in m.lower() for tok in skip_tokens)]
+    if not eligible:
+        eligible = list(models)
+
+    scored = sorted(
+        enumerate(eligible),
+        key=lambda item: (
+            1 if ("preview" in item[1].lower() or "-free" in item[1].lower()) else 0,
+            family_bucket(item[1]),
+            item[0],
+        ),
+    )
+    selected: list[str] = []
+    seen_families: set[int] = set()
+    # First pick one candidate per model family so one broken alias doesn't stall the probe.
+    for _, mid in scored:
+        fam = family_bucket(mid)
+        if fam not in seen_families:
+            seen_families.add(fam)
+            selected.append(mid)
+            if len(selected) >= limit:
+                return selected
+    for _, mid in scored:
+        if mid not in selected:
+            selected.append(mid)
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def _pick_probe_model(models: list[str]) -> str | None:
+    candidates = _pick_probe_candidates(models, limit=1)
+    return candidates[0] if candidates else None
+
+
+def _protocol_endpoint_suffix(protocol: str) -> str:
+    return {
+        "openai": "/chat/completions",
+        "openai-responses": "/responses",
+        "anthropic": "/messages",
+        "gemini": ":generateContent",
+    }.get(str(protocol or "openai").lower(), "/chat/completions")
+
+
+def _build_auth_headers(protocol: str, token: str | None) -> dict[str, str]:
+    headers: dict[str, str] = {"User-Agent": "coding-hub-custom-router/1"}
+    if not token:
+        return headers
+    proto = str(protocol or "openai").lower()
+    if proto in {"openai", "openai-responses"}:
+        headers["Authorization"] = f"Bearer {token}"
+    elif proto == "anthropic":
+        headers["x-api-key"] = token
+        headers["anthropic-version"] = "2023-06-01"
+    elif proto == "gemini":
+        headers["x-goog-api-key"] = token
+    return headers
+
+
+def _request_json(
+    method: str,
     url: str,
-    payload: dict[str, Any],
+    payload: dict[str, Any] | None,
     headers: dict[str, str],
     *,
     timeout: float,
     router_module: Any,
+    secret: str | None = None,
 ) -> Any:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Accept": "application/json", "Content-Type": "application/json", **headers},
-        method="POST",
-    )
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    req_headers = {"Accept": "application/json", **headers}
+    if payload is not None:
+        req_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            raw = resp.read(2 * 1024 * 1024)
     except urllib.error.HTTPError as exc:
         retry_after = exc.headers.get("Retry-After") if exc.headers else None
         error_code = None
+        error_detail = None
         context_exceeded = False
         try:
             err_body = exc.read(65536)
@@ -938,7 +1080,8 @@ def _post_json(
             match = re.search(r'"(?:code|type|error_code)"\s*:\s*"([^"]{1,80})"', err_text)
             if match and router_module.SAFE_ERROR_CODE_PATTERN.fullmatch(match.group(1).strip()):
                 error_code = match.group(1).strip()
-        msg = f"HTTP {exc.code}" + (f" ({error_code})" if error_code else "")
+            error_detail = _extract_safe_error_detail(err_text, secret, router_module)
+        msg = f"HTTP {exc.code}" + (f" ({error_code})" if error_code else "") + (f": {error_detail}" if error_detail else "")
         raise router_module.ApiRequestError(
             msg,
             status=exc.code,
@@ -949,7 +1092,7 @@ def _post_json(
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason_value = getattr(exc, "reason", exc)
         network_timeout = isinstance(reason_value, (TimeoutError, socket.timeout)) or "timed out" in str(reason_value).lower()
-        reason = router_module.redact_text(str(reason_value))[:240]
+        reason = _mask_secret_text(str(reason_value), secret, router_module)[:240]
         raise router_module.ApiRequestError(
             "网络超时" if network_timeout else f"网络错误: {reason}",
             network_timeout=network_timeout,
@@ -958,6 +1101,355 @@ def _post_json(
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise router_module.ApiRequestError("API 返回了非 JSON 响应") from exc
+
+
+def _resolve_transient_provider_input(
+    root: Path,
+    raw_input: Any,
+    *,
+    powertools_path: Path | None = None,
+) -> tuple[dict[str, Any], str | None, str, str | None, bool]:
+    """Validate ephemeral form/provider params and resolve credential in memory only."""
+    if not isinstance(raw_input, dict):
+        raise ValueError("请求参数必须是 JSON 对象")
+
+    store, _ = read_store(root)
+    saved_map = {p["id"].casefold(): p for p in store.get("providers", [])}
+    ref_id_raw = raw_input.get("providerId") or raw_input.get("id")
+    saved_provider = None
+    if isinstance(ref_id_raw, str) and ref_id_raw.strip():
+        ref_id = validate_provider_id(ref_id_raw)
+        saved_provider = saved_map.get(ref_id.casefold())
+
+    raw_protocol = raw_input.get("protocol") or (saved_provider or {}).get("protocol") or "openai"
+    protocol = str(raw_protocol).strip().lower()
+    if protocol not in SUPPORTED_PROTOCOLS:
+        raise ValueError(f"不支持的协议: {protocol}")
+
+    raw_base_url = raw_input.get("baseUrl")
+    if (raw_base_url is None or (isinstance(raw_base_url, str) and not raw_base_url.strip())) and saved_provider is not None:
+        raw_base_url = saved_provider.get("baseUrl")
+    base_url = validate_base_url(raw_base_url, protocol)
+
+    token_env = validate_token_env(raw_input.get("tokenEnv")) if "tokenEnv" in raw_input else (
+        saved_provider.get("tokenEnv") if saved_provider else None
+    )
+    transient_raw = raw_input.get("apiKey")
+    if transient_raw is not None and not isinstance(transient_raw, str):
+        raise ValueError("临时测试密钥必须是字符串")
+    transient_key = transient_raw.strip() if isinstance(transient_raw, str) and transient_raw.strip() else None
+    if transient_key is not None and (len(transient_key) > 512 or CONTROL_RE.search(transient_key)):
+        raise ValueError("临时测试密钥格式不合法")
+
+    candidate_model = raw_input.get("model")
+    if candidate_model is not None and not isinstance(candidate_model, str):
+        raise ValueError("测试模型 ID 必须是字符串")
+    chosen_model = candidate_model.strip() if isinstance(candidate_model, str) and candidate_model.strip() else None
+    if chosen_model and not review_settings.safe_model_id(chosen_model):
+        raise ValueError("测试模型 ID 格式不合法或包含敏感特征")
+
+    raw_models = raw_input.get("models")
+    form_models: list[str] = []
+    if isinstance(raw_models, list):
+        form_models = _validate_models_list(raw_models)
+    elif isinstance(raw_models, str) and raw_models.strip():
+        form_models = _validate_models_list([item.strip() for item in re.split(r"[\r\n,]+", raw_models) if item.strip()])
+    elif saved_provider is not None:
+        form_models = list(saved_provider.get("models") or [])
+
+    if not chosen_model and len(form_models) == 1:
+        chosen_model = form_models[0]
+
+    temp_provider = {
+        "id": saved_provider["id"] if saved_provider else (ref_id_raw.strip() if isinstance(ref_id_raw, str) and ref_id_raw.strip() else "ephemeral"),
+        "name": (saved_provider or {}).get("name") or "ephemeral",
+        "source": (saved_provider or {}).get("source") or "manual",
+        "powertoolsProviderId": (saved_provider or {}).get("powertoolsProviderId"),
+        "protocol": protocol,
+        "baseUrl": base_url,
+        "tokenEnv": token_env,
+        "models": form_models,
+        "modelMapping": (saved_provider or {}).get("modelMapping") or {},
+    }
+
+    secret: str | None = None
+    cred_source = "none"
+    if transient_key:
+        secret = transient_key
+        cred_source = "inline"
+    elif token_env:
+        env_val = os.environ.get(token_env)
+        if env_val and env_val.strip():
+            secret = env_val.strip()
+            cred_source = f"env:{token_env}"
+        else:
+            cred_source = f"env:{token_env}:missing"
+    elif saved_provider is not None:
+        resolved = resolve_provider_secret(saved_provider, powertools_path=powertools_path)
+        if resolved:
+            secret = resolved
+            cred_source = "powertools" if saved_provider.get("source") == "powertools" else "saved"
+
+    probe_flag = True if raw_input.get("probe") is None else bool(raw_input.get("probe"))
+    return temp_provider, secret, cred_source, chosen_model, probe_flag
+
+
+def fetch_provider_models(
+    root: Path,
+    raw_input: Any,
+    *,
+    timeout: float = 8.0,
+    powertools_path: Path | None = None,
+    router_module: Any = None,
+) -> dict[str, Any]:
+    """Fetch and sanitize upstream model list for a manual or saved custom provider."""
+    router = router_module or review_settings.load_router()
+    provider, secret, cred_source, _, _ = _resolve_transient_provider_input(
+        root, raw_input, powertools_path=powertools_path
+    )
+    protocol = provider["protocol"]
+    base_url = provider["baseUrl"].rstrip("/")
+    if cred_source.endswith(":missing"):
+        env_name = provider.get("tokenEnv")
+        return {
+            "ok": False,
+            "protocol": protocol,
+            "baseUrl": base_url,
+            "credentialSource": cred_source,
+            "httpStatus": 401,
+            "latencyMs": 0,
+            "count": 0,
+            "models": [],
+            "modelMeta": {},
+            "error": f"环境变量 {env_name} 未设置；可先在“临时测试密钥”框填入 Key 测试，或在系统环境中设置该变量。",
+        }
+
+    headers = _build_auth_headers(protocol, secret)
+    models_url = f"{base_url}/models"
+    started = time.monotonic()
+    try:
+        payload = _request_json(
+            "GET", models_url, None, headers, timeout=timeout, router_module=router, secret=secret
+        )
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+        raw_items = router.extract_model_items(payload)
+    except (router.ApiRequestError, router.RouterError) as exc:
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+        status_val = getattr(exc, "status", None)
+        return {
+            "ok": False,
+            "protocol": protocol,
+            "baseUrl": base_url,
+            "credentialSource": cred_source,
+            "httpStatus": status_val,
+            "latencyMs": latency_ms,
+            "count": 0,
+            "models": [],
+            "modelMeta": {},
+            "error": _mask_secret_text(str(exc), secret, router),
+        }
+
+    models: list[str] = []
+    seen: set[str] = set()
+    model_meta: dict[str, dict[str, Any]] = {}
+    for item in raw_items:
+        mid = router.model_id(item)
+        if not mid:
+            continue
+        if protocol == "gemini" and mid.startswith("models/"):
+            mid = mid.removeprefix("models/")
+        if not review_settings.safe_model_id(mid) or review_settings.CREDENTIAL_ID.search(mid):
+            continue
+        folded = mid.casefold()
+        if folded in seen:
+            continue
+        seen.add(folded)
+        models.append(mid)
+        if isinstance(item, dict):
+            meta_entry: dict[str, Any] = {}
+            cw = router.first_int(item, "context_window", "max_context_window", "context_length", "max_input_tokens", "inputTokenLimit")
+            if cw and 1024 <= cw <= 10_000_000:
+                meta_entry["contextWindow"] = cw
+            mo = router.first_int(item, "max_output_tokens", "outputTokenLimit", "max_tokens")
+            if mo and 64 <= mo <= 1_000_000:
+                meta_entry["maxOutputTokens"] = mo
+            if meta_entry:
+                model_meta[mid] = meta_entry
+        if len(models) >= MAX_MODELS_PER_PROVIDER:
+            break
+
+    return {
+        "ok": True,
+        "protocol": protocol,
+        "baseUrl": base_url,
+        "credentialSource": cred_source,
+        "httpStatus": 200,
+        "latencyMs": latency_ms,
+        "count": len(models),
+        "models": models,
+        "modelMeta": model_meta,
+        "message": f"已从上游拉取 {len(models)} 个模型（耗时 {latency_ms} ms）。" if models else "连接成功，但上游 /models 未返回可用模型 ID。",
+    }
+
+
+def test_provider_connection(
+    root: Path,
+    raw_input: Any,
+    *,
+    timeout: float = 8.0,
+    probe_timeout: float = 10.0,
+    powertools_path: Path | None = None,
+    router_module: Any = None,
+) -> dict[str, Any]:
+    """Verify upstream reachability, auth, /models discovery, and optional minimal inference."""
+    router = router_module or review_settings.load_router()
+    provider, secret, cred_source, chosen_model, probe_flag = _resolve_transient_provider_input(
+        root, raw_input, powertools_path=powertools_path
+    )
+    protocol = provider["protocol"]
+    base_url = provider["baseUrl"].rstrip("/")
+    if cred_source.endswith(":missing"):
+        env_name = provider.get("tokenEnv")
+        return {
+            "ok": False,
+            "protocol": protocol,
+            "baseUrl": base_url,
+            "credentialSource": cred_source,
+            "httpStatus": 401,
+            "latencyMs": 0,
+            "modelsCount": 0,
+            "modelsPreview": [],
+            "testedModel": chosen_model,
+            "inferenceOk": None,
+            "error": f"环境变量 {env_name} 未设置；可先在“临时测试密钥”框填入 Key 测试。",
+        }
+
+    models_res = fetch_provider_models(
+        root, raw_input, timeout=timeout, powertools_path=powertools_path, router_module=router
+    )
+    models_ok = bool(models_res.get("ok"))
+    discovered = list(models_res.get("models") or [])
+    candidate_pool = discovered or list(provider.get("models") or [])
+    probe_candidates = [chosen_model] if chosen_model else _pick_probe_candidates(candidate_pool, limit=4)
+    test_model = probe_candidates[0] if probe_candidates else None
+    endpoint = _protocol_endpoint_suffix(protocol)
+
+    # Return early if /models failed cleanly unless gateway lacks /models (404/405) and user named a model to probe.
+    models_status = models_res.get("httpStatus")
+    if not models_ok and not (probe_flag and test_model and models_status in (404, 405)):
+        return {
+            "ok": False,
+            "protocol": protocol,
+            "baseUrl": base_url,
+            "credentialSource": cred_source,
+            "httpStatus": models_status,
+            "latencyMs": models_res.get("latencyMs", 0),
+            "modelsOk": False,
+            "modelsCount": 0,
+            "modelsPreview": [],
+            "testedModel": test_model,
+            "endpoint": "/models",
+            "inferenceOk": None,
+            "error": models_res.get("error") or "连接测试失败",
+        }
+
+    inference_ok: bool | None = None
+    inference_error: str | None = None
+    probe_status: int | None = None
+    probe_latency_ms = 0
+    tried_models: list[str] = []
+    total_budget = max(float(timeout) + float(probe_timeout), 18.0)
+    deadline = time.monotonic() + total_budget
+    if probe_flag and probe_candidates:
+        for cand_model in probe_candidates:
+            remaining_budget = deadline - time.monotonic()
+            if remaining_budget <= 1.0 and tried_models:
+                break
+            test_model = cand_model
+            tried_models.append(cand_model)
+            upstream_target = (provider.get("modelMapping") or {}).get(cand_model, cand_model)
+            started = time.monotonic()
+            call_timeout = min(float(probe_timeout), max(2.5, remaining_budget))
+            try:
+                text, issue, _, _ = execute_custom_provider_call(
+                    provider,
+                    upstream_model=upstream_target,
+                    prompt="Reply with OK.",
+                    max_output_tokens=16,
+                    reasoning_effort=None,
+                    timeout=call_timeout,
+                    router_module=router,
+                    powertools_path=powertools_path,
+                    resolved_token=secret,
+                )
+                probe_latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+                if issue and issue != "max_output_tokens":
+                    inference_ok = False
+                    inference_error = f"探针返回异常: {issue}"
+                elif text or issue == "max_output_tokens":
+                    inference_ok = True
+                    inference_error = None
+                    probe_status = 200
+                    break
+                else:
+                    inference_ok = False
+                    inference_error = "探针返回空输出"
+            except router.ApiRequestError as exc:
+                probe_latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+                inference_ok = False
+                probe_status = getattr(exc, "status", None)
+                inference_error = _mask_secret_text(str(exc), secret, router)
+                # Auth/permission failures or transport failures apply to the whole provider; stop immediately.
+                if probe_status in (401, 403) or probe_status is None:
+                    break
+
+    total_latency = probe_latency_ms or int(models_res.get("latencyMs") or 0)
+    ok = (models_ok and inference_ok is not False) or bool(inference_ok)
+    if not ok:
+        if models_ok and inference_error:
+            hint = ""
+            if protocol == "openai":
+                hint = "（若为 Cockpit / Codex 原生 Responses 服务，请改选 OpenAI Responses (/responses)）"
+            tried_note = f"（已依次尝试 {', '.join(tried_models)}）" if len(tried_models) > 1 else ""
+            message = f"目录 /models 已连通（{len(discovered)} 个模型），但 {test_model} 发往 {endpoint} 探针失败{tried_note}：{inference_error}{hint}"
+        else:
+            message = inference_error or models_res.get("error") or "连接测试失败"
+    elif inference_ok:
+        message = f"连接与对话探针通过（模型 {test_model}，发现 {len(discovered)} 个上游模型，耗时 {total_latency} ms）。"
+    else:
+        message = f"目录接口连通正常（发现 {len(discovered)} 个上游模型，耗时 {total_latency} ms）。"
+
+    return {
+        "ok": ok,
+        "protocol": protocol,
+        "baseUrl": base_url,
+        "credentialSource": cred_source,
+        "httpStatus": 200 if ok else (probe_status or models_status or None),
+        "latencyMs": total_latency,
+        "modelsOk": models_ok,
+        "modelsCount": len(discovered),
+        "modelsPreview": discovered[:20],
+        "testedModel": test_model,
+        "triedModels": tried_models,
+        "endpoint": endpoint if (probe_flag and tried_models) else "/models",
+        "inferenceOk": inference_ok,
+        "message": message if ok else None,
+        "error": None if ok else message,
+    }
+
+
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    timeout: float,
+    router_module: Any,
+    secret: str | None = None,
+) -> Any:
+    return _request_json(
+        "POST", url, payload, headers, timeout=timeout, router_module=router_module, secret=secret
+    )
 
 
 def execute_custom_provider_call(
@@ -970,35 +1462,32 @@ def execute_custom_provider_call(
     timeout: float,
     router_module: Any,
     powertools_path: Path | None = None,
+    resolved_token: str | None = None,
 ) -> tuple[str | None, str | None, str | None, dict[str, Any]]:
     """Execute one non-streaming prompt call against a configured custom provider."""
     protocol = str(provider.get("protocol") or "openai").lower()
     base_url = str(provider["baseUrl"]).rstrip("/")
-    token = resolve_provider_secret(provider, powertools_path=powertools_path)
+    token = resolved_token if resolved_token is not None else resolve_provider_secret(provider, powertools_path=powertools_path)
     token_env = provider.get("tokenEnv")
     if isinstance(token_env, str) and token_env and not token:
         raise router_module.ApiRequestError(
             f"自定义供应商环境变量 {token_env} 未设置",
             status=401,
         )
-    headers: dict[str, str] = {"User-Agent": "coding-hub-custom-router/1"}
+    headers = _build_auth_headers(protocol, token)
 
     if protocol == "openai-responses":
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         payload: dict[str, Any] = {"model": upstream_model, "input": prompt, "store": False}
         if max_output_tokens:
             payload["max_output_tokens"] = max_output_tokens
         if reasoning_effort:
             payload["reasoning"] = {"effort": reasoning_effort}
-        response = _post_json(f"{base_url}/responses", payload, headers, timeout=timeout, router_module=router_module)
+        response = _post_json(f"{base_url}/responses", payload, headers, timeout=timeout, router_module=router_module, secret=token)
         text, issue = router_module.completed_response_text(response)
         resp_model = response.get("model") if isinstance(response, dict) else None
         return text, issue, resp_model, router_module.extract_response_usage(response)
 
     if protocol == "openai":
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
         payload = {
             "model": upstream_model,
             "messages": [{"role": "user", "content": prompt}],
@@ -1008,33 +1497,28 @@ def execute_custom_provider_call(
             payload["max_tokens"] = max_output_tokens
         if reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort
-        response = _post_json(f"{base_url}/chat/completions", payload, headers, timeout=timeout, router_module=router_module)
+        response = _post_json(f"{base_url}/chat/completions", payload, headers, timeout=timeout, router_module=router_module, secret=token)
         text, issue = _extract_openai_chat_text(response)
         resp_model = response.get("model") if isinstance(response, dict) else None
         return text, issue, resp_model, router_module.extract_response_usage(response)
 
     if protocol == "anthropic":
-        if token:
-            headers["x-api-key"] = token
-        headers["anthropic-version"] = "2023-06-01"
         payload = {
             "model": upstream_model,
             "max_tokens": max_output_tokens or 1600,
             "messages": [{"role": "user", "content": prompt}],
         }
-        response = _post_json(f"{base_url}/messages", payload, headers, timeout=timeout, router_module=router_module)
+        response = _post_json(f"{base_url}/messages", payload, headers, timeout=timeout, router_module=router_module, secret=token)
         text, issue = _extract_anthropic_text(response)
         resp_model = response.get("model") if isinstance(response, dict) else None
         return text, issue, resp_model, router_module.extract_response_usage(response)
 
     if protocol == "gemini":
-        if token:
-            headers["x-goog-api-key"] = token
         payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
         if max_output_tokens:
             payload["generationConfig"] = {"maxOutputTokens": max_output_tokens}
         url = f"{base_url}/models/{quote(upstream_model, safe='')}:generateContent"
-        response = _post_json(url, payload, headers, timeout=timeout, router_module=router_module)
+        response = _post_json(url, payload, headers, timeout=timeout, router_module=router_module, secret=token)
         text, issue = _extract_gemini_text(response)
         usage_raw = response.get("usageMetadata") if isinstance(response, dict) else None
         usage = router_module.extract_response_usage(

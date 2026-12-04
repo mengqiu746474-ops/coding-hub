@@ -54,8 +54,17 @@ class MockCustomProtocolHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        expected = getattr(self.server, "required_token", None)
+        if expected and self.headers.get("Authorization") != f"Bearer {expected}":
+            self._send(401, {"error": {"code": "invalid_api_key", "message": "bad key"}})
+            return
         if self.path == "/v1/models":
-            self._send(200, {"data": [{"id": "local-gateway-model", "context_window": 256000, "supports_tools": True}]})
+            self._send(200, {
+                "data": [
+                    {"id": "local-gateway-model", "context_window": 256000, "supports_tools": True},
+                    {"id": "upstream-sync-coder", "context_window": 200000, "max_output_tokens": 16384},
+                ]
+            })
             return
         self._send(404, {"error": "not_found"})
 
@@ -199,7 +208,8 @@ class CustomModelsTest(unittest.TestCase):
         self.assertIn("prov_custom::gpt-6.2-astra", merged)
         self.assertIn("astra-alias", merged)
         self.assertEqual(merged["astra-alias"].upstream_model, "gpt-6.2-astra")
-        self.assertIn("host-native/pro", merged)
+        self.assertIn("host-native/gemini-4-hydrogen", merged)
+        self.assertIn("host-native/claude-opus-5.5", merged)
 
         policy = router.load_policy(ROOT / "skills" / "task-model-routing" / "assets" / "agentteams-routing.json")
         doc = router.build_route_document(
@@ -213,7 +223,8 @@ class CustomModelsTest(unittest.TestCase):
         )
         self.assertEqual(doc["roles"]["coding_implementer"]["selected"]["pool"], "custom")
         self.assertEqual(doc["roles"]["coding_implementer"]["selected"]["model"], "prov_custom::gpt-6.2-astra")
-        self.assertEqual(doc["roles"]["fast_worker"]["selected"]["model"], "host-native/flash_lite")
+        self.assertEqual(doc["roles"]["fast_worker"]["selected"]["model"], "host-native/gemini-4-carbon")
+        self.assertEqual(doc["roles"]["fast_worker"]["selected"]["hostSubagentModel"], "flash_lite")
         self.assertEqual(doc["roles"]["fast_worker"]["selected"]["channel"], "host-native")
         self.assertEqual(doc["roles"]["fast_worker"]["selected"]["executionTransport"], "host-subagent")
         self.assertEqual(doc["roles"]["coding_reviewer"]["selected"]["model"], "gpt-6.1-sol")
@@ -525,6 +536,9 @@ class CustomModelsTest(unittest.TestCase):
             doc = json.loads(body)
             self.assertEqual(doc["sync"]["syncedProviders"], 1)
             self.assertGreaterEqual(doc["pools"]["counts"]["custom"], 2)
+            # Without a live local gateway configured, stale catalog snapshot rows must not be listed.
+            self.assertEqual(doc["pools"]["counts"]["localGateway"], 0)
+            self.assertEqual(doc["catalogInfo"]["source"], "live-only")
 
             st, preview_body = req("/api/custom-models/preview-route", {}, token="tok-cc")
             self.assertEqual(st, 200)
@@ -608,7 +622,7 @@ const response = (ok, payload) => ({ ok, status: ok ? 200 : 500, json: async () 
   };
   run("renderCustomModelsDoc(docFixture)");
   assert.match(element('custom-powertools-status').textContent, /蒙湫专用/);
-  assert.match(element('custom-pool-summary').textContent, /自定义模型 1.*本机网关 1.*宿主自有 1/);
+  assert.match(element('custom-pool-summary').textContent, /自定义模型 1.*本机实时网关 1.*宿主原生 1/);
   assert.match(element('custom-provider-list').textContent, /蒙湫专用.*Powertools 同步/);
   assert.equal(element('custom-role-select-coding_implementer').value, 'custom');
   assert.equal(element('custom-role-select-fast_worker').value, 'host-native');
@@ -622,10 +636,293 @@ const response = (ok, payload) => ({ ok, status: ok ? 200 : 500, json: async () 
   element('custom-sync-powertools').listeners.click();
   await flush();
   assert.ok(posts.some(p => p.url === '/api/custom-models/sync-powertools'));
+
+  // Inline test-provider and fetch-models buttons should use transient apiKey without saving it.
+  element('custom-provider-id').value = 'manual-gw';
+  element('custom-provider-name').value = 'Manual GW';
+  element('custom-provider-protocol').value = 'openai';
+  element('custom-provider-baseurl').value = 'http://127.0.0.1:18080/v1';
+  element('custom-provider-apikey').value = 'sk-ephemeral-ui-secret-99';
+  context.fetch = async (url, options = {}) => {
+    posts.push({ url, options });
+    if (url === '/api/custom-models/fetch-models') {
+      return response(true, { ok: true, models: ['synced-model-a', 'synced-model-b'], modelMeta: { 'synced-model-a': { contextWindow: 200000 } }, message: 'ok 2' });
+    }
+    if (url === '/api/custom-models/test-provider') {
+      return response(true, { ok: true, message: 'probe ok' });
+    }
+    if (url === '/api/custom-models') {
+      return response(true, context.docFixture);
+    }
+    return response(true, {});
+  };
+  element('custom-provider-fetch').listeners.click();
+  await flush();
+  assert.match(element('custom-provider-models').value, /synced-model-a/);
+  assert.match(element('custom-provider-test-result').textContent, /ok 2/);
+  element('custom-provider-test').listeners.click();
+  await flush();
+  assert.match(element('custom-provider-test-result').textContent, /probe ok/);
+  await run("submitCustomProvider({ preventDefault() {} })");
+  const saveCall = posts.find(p => p.url === '/api/custom-models');
+  assert.ok(saveCall);
+  assert.ok(!saveCall.options.body.includes('sk-ephemeral-ui-secret-99'));
+  assert.equal(element('custom-provider-apikey').value, '');
 })();
 '''
         proc = subprocess.run(["node", "-e", script, str(ROOT / "control-center")], capture_output=True, text=True, encoding="utf-8", check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_fetch_models_and_test_provider_never_persist_transient_key(self):
+        srv_up = http.server.HTTPServer(("127.0.0.1", 0), MockCustomProtocolHandler)
+        srv_up.calls = []
+        srv_up.required_token = "sk-transient-only-token-8888"
+        up_port = srv_up.server_address[1]
+        th_up = threading.Thread(target=srv_up.serve_forever, daemon=True)
+        th_up.start()
+        self.addCleanup(th_up.join, 2)
+        self.addCleanup(srv_up.server_close)
+        self.addCleanup(srv_up.shutdown)
+
+        base_url = f"http://127.0.0.1:{up_port}/v1"
+        with mock.patch.dict(os.environ, CODING_HUB_STATE_DIR=str(self.state), AGY_POWERTOOLS_DATA_DIR=str(self.root)):
+            hub = control_center.HubServer(("127.0.0.1", 0), "tok-test-api")
+            hub_port = hub.server_address[1]
+            th_hub = threading.Thread(target=hub.serve_forever, daemon=True)
+            th_hub.start()
+            self.addCleanup(th_hub.join, 2)
+            self.addCleanup(hub.server_close)
+            self.addCleanup(hub.shutdown)
+
+            def post(path, payload):
+                req = Request(
+                    f"http://127.0.0.1:{hub_port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Coding-Hub-Token": "tok-test-api"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=8) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+
+            st, bad = post("/api/custom-models/fetch-models", {
+                "protocol": "openai",
+                "baseUrl": base_url,
+                "apiKey": "sk-wrong-key-9999",
+            })
+            self.assertEqual(st, 200)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["httpStatus"], 401)
+            self.assertNotIn("sk-wrong-key-9999", json.dumps(bad))
+
+            st, synced = post("/api/custom-models/fetch-models", {
+                "protocol": "openai",
+                "baseUrl": base_url,
+                "apiKey": "sk-transient-only-token-8888",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(synced["ok"])
+            self.assertIn("upstream-sync-coder", synced["models"])
+            self.assertEqual(synced["modelMeta"]["upstream-sync-coder"]["contextWindow"], 200000)
+
+            st, tested = post("/api/custom-models/test-provider", {
+                "protocol": "openai",
+                "baseUrl": base_url,
+                "apiKey": "sk-transient-only-token-8888",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(tested["ok"])
+            self.assertTrue(tested["inferenceOk"])
+            self.assertNotIn("sk-transient-only-token-8888", json.dumps(tested))
+            self.assertFalse((self.state / custom_models.STORE_FILE).exists())
+
+    def test_provider_error_detail_redacts_secrets_and_reports_probe_stage(self):
+        class ProbeFailHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    raw = json.dumps({
+                        "data": [{"id": "codex-auto-review"}, {"id": "gpt-6.2-astra"}]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                raw = json.dumps({
+                    "error": {
+                        "code": "server_error",
+                        "message": "Use /v1/responses instead for user@example.com with sk-secret-inline-9999",
+                    }
+                }).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), ProbeFailHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with mock.patch.dict(os.environ, CODING_HUB_STATE_DIR=str(self.state), AGY_POWERTOOLS_DATA_DIR=str(self.root)):
+            res = custom_models.test_provider_connection(
+                self.state,
+                {
+                    "protocol": "openai",
+                    "baseUrl": f"http://127.0.0.1:{port}/v1",
+                    "apiKey": "sk-secret-inline-9999",
+                },
+            )
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["modelsOk"])
+            self.assertEqual(res["modelsCount"], 2)
+            self.assertEqual(res["testedModel"], "gpt-6.2-astra")
+            self.assertEqual(res["endpoint"], "/chat/completions")
+            self.assertIn("目录 /models 已连通", res["error"])
+            self.assertIn("Use /v1/responses instead", res["error"])
+            self.assertIn("OpenAI Responses (/responses)", res["error"])
+            self.assertNotIn("user@example.com", res["error"])
+            self.assertNotIn("sk-secret-inline-9999", res["error"])
+
+    def test_probe_prioritizes_flagship_and_retries_next_candidate_on_model_error(self):
+        called_models = []
+
+        class SelectiveResponsesHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    raw = json.dumps({
+                        "data": [
+                            {"id": "hy4-preview-f"},
+                            {"id": "gpt-6.2-astra"},
+                            {"id": "deepseek-v4-pro"},
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                model_id = body.get("model")
+                called_models.append((self.path, model_id))
+                if self.path == "/v1/responses" and model_id == "deepseek-v4-pro":
+                    raw = json.dumps({"status": "completed", "output_text": "OK"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                raw = json.dumps({"error": {"code": "server_error", "message": f"model [{model_id}] service info not found"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SelectiveResponsesHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with mock.patch.dict(os.environ, CODING_HUB_STATE_DIR=str(self.state), AGY_POWERTOOLS_DATA_DIR=str(self.root)):
+            res = custom_models.test_provider_connection(
+                self.state,
+                {
+                    "protocol": "openai-responses",
+                    "baseUrl": f"http://127.0.0.1:{port}/v1",
+                    "apiKey": "sk-test-multi-1234",
+                },
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["inferenceOk"])
+            self.assertEqual(res["testedModel"], "deepseek-v4-pro")
+            self.assertEqual(called_models, [("/v1/responses", "gpt-6.2-astra"), ("/v1/responses", "deepseek-v4-pro")])
+
+    def test_validate_enabled_null_sync_manual_collision_and_health_summary_counts(self):
+        import pool_quota
+
+        # P1 #6: explicit enabled=None must normalize cleanly to True.
+        prov = custom_models.validate_provider({
+            "id": "prov-null-enabled",
+            "protocol": "openai",
+            "baseUrl": "http://127.0.0.1:18080/v1",
+            "enabled": None,
+            "models": ["m1"],
+        })
+        self.assertTrue(prov["enabled"])
+
+        # P0 #3: sync_powertools must merge rather than crash when a manual entry shares the same case-insensitive ID.
+        pt_file = self.root / "providers-collision.json"
+        pt_file.write_text(json.dumps({
+            "providers": [{
+                "id": "pt-acme",
+                "name": "Acme PT",
+                "protocol": "openai",
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                "apiKey": "sk-pt-secret-99999",
+                "models": ["m-pt"],
+            }]
+        }), encoding="utf-8")
+        custom_models.save_store(self.state, {
+            "schemaVersion": 1,
+            "providers": [{
+                "id": "PT-ACME",
+                "name": "Edited PT",
+                "source": "manual",
+                "protocol": "openai",
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                "enabled": False,
+                "models": ["m-pt"],
+                "modelMapping": {"alias-pt": "m-pt"},
+            }],
+            "customModels": [
+                {"id": "extra-1", "providerId": "PT-ACME", "enabled": True},
+            ],
+        })
+        synced, _ = custom_models.sync_powertools(self.state, powertools_path=pt_file)
+        self.assertEqual(len(synced["providers"]), 1)
+        self.assertEqual(synced["providers"][0]["source"], "powertools")
+        self.assertFalse(synced["providers"][0]["enabled"])
+        self.assertEqual(synced["providers"][0]["modelMapping"], {"alias-pt": "m-pt"})
+
+        # P2 #11: deduplicate overlapping model/mapping names and count enabled customModels.
+        summary = pool_quota.build_custom_pool_health_summary({
+            "providers": [{
+                "id": "p1",
+                "enabled": True,
+                "models": ["m1", "m2"],
+                "modelMapping": {"m1": "upstream-m1", "m-alias": "m2"},
+            }],
+            "customModels": [{"id": "standalone-m", "providerId": "p1", "enabled": True}],
+        }, None)
+        self.assertEqual(summary["enabledModels"], 4)
 
 
 if __name__ == "__main__":

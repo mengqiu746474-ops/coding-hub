@@ -18,7 +18,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 from host_state import write_snapshot
+import agent_paths
 import custom_models
+import host_models
+import pool_quota
 import review_settings
 import muse_browser
 
@@ -33,7 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 COMPONENT_UPDATER = Path(__file__).with_name("component-updater.py")
 CODING_HUB = REPO_ROOT / "plugins" / "coding-hub" / "scripts" / "coding_hub.py"
 MAX_REQUEST_BYTES = 128 * 1024
-REQUEST_TIMEOUT_SECONDS = 10
+REQUEST_TIMEOUT_SECONDS = 30
 UNIFIED_COMPONENT_FIELDS = (
     "currentVersion",
     "currentCommit",
@@ -171,10 +174,6 @@ def _custom_models_context(root: Path, store: dict[str, Any] | None = None, *, t
         store, read_err = custom_models.read_store(root)
     else:
         read_err = None
-    try:
-        local = router.load_catalog(router.find_default_catalog())
-    except Exception:
-        local = {}
     settings = None
     live = None
     live_error = None
@@ -182,18 +181,46 @@ def _custom_models_context(root: Path, store: dict[str, Any] | None = None, *, t
         settings = router.load_api_settings(router.find_default_config())
     except Exception:
         settings = router.ApiSettings(provider="custom-only", base_url="http://127.0.0.1:1/v1", wire_api="responses")
-    if try_live and settings.provider != "custom-only":
+    if settings.provider != "custom-only":
         try:
-            live = router.fetch_live_models(settings, 4)
+            live = router.fetch_live_models(settings, 4 if try_live else 1.5)
         except Exception as exc:
             live_error = router.redact_text(str(exc))
-    base = router.merge_model_metadata(local, live)
+    if live is not None:
+        try:
+            local = router.load_catalog(router.find_default_catalog())
+        except Exception:
+            local = {}
+        base = router.merge_model_metadata(local, live)
+        catalog_source = "live"
+    else:
+        # Never expose stale historical model-catalog-snapshot rows as real-time candidates in Control Center.
+        base = {}
+        catalog_source = "live-error" if live_error else "live-only"
     split_cfg = store.get("splitPolicy") or {}
     include_native = bool(split_cfg.get("includeHostNative", True)) or any(
         v == "host-native" for v in (split_cfg.get("rolePools") or {}).values()
     )
     models_map, _, _ = router.merge_custom_and_native_models(
-        base, store, include_host_native=include_native
+        base, store, include_host_native=include_native, state_dir=root
+    )
+    host_models_doc = host_models.discover_active(state_dir=root)
+    active_host_doc = host_models_doc.get("activeHost") or {}
+    try:
+        health_state = router.load_health_state(root / "health.json")
+    except Exception:
+        health_state = None
+    quota_summary = pool_quota.collect_quota_summary(
+        gateway_base_url=None if settings.provider == "custom-only" else settings.base_url,
+        gateway_headers=settings.headers,
+        gateway_token=settings.token,
+        offline=not try_live,
+        state_dir=root,
+        custom_store=store,
+        health_state=health_state,
+        gateway_timeout=1.0,
+        current_host=host_models_doc.get("currentHost"),
+        current_host_name=active_host_doc.get("hostName"),
     )
     return {
         "router": router,
@@ -203,8 +230,48 @@ def _custom_models_context(root: Path, store: dict[str, Any] | None = None, *, t
         "live": live,
         "liveError": live_error,
         "modelsMap": models_map,
+        "hostModels": host_models_doc,
         "includeNative": include_native,
+        "catalogSource": catalog_source,
+        "quotaSummary": quota_summary,
     }
+
+
+def _snapshot_quota_summary() -> dict[str, Any] | None:
+    try:
+        root = state_dir()
+        router = review_settings.load_router()
+        store, _ = custom_models.read_store(root)
+        gw_url = None
+        gw_headers: dict[str, str] = {}
+        gw_token: str | None = None
+        try:
+            settings = router.load_api_settings(router.find_default_config())
+            gw_url = settings.base_url
+            gw_headers = settings.headers
+            gw_token = settings.token
+        except Exception:
+            pass
+        try:
+            health_state = router.load_health_state(root / "health.json")
+        except Exception:
+            health_state = None
+        active_host_id = host_models.detect_current_host(root)
+        active_host_name = host_models.HOST_LABELS.get(active_host_id, active_host_id)
+        return pool_quota.collect_quota_summary(
+            gateway_base_url=gw_url,
+            gateway_headers=gw_headers,
+            gateway_token=gw_token,
+            offline=False,
+            state_dir=root,
+            custom_store=store,
+            health_state=health_state,
+            gateway_timeout=0.8,
+            current_host=active_host_id,
+            current_host_name=active_host_name,
+        )
+    except Exception:
+        return None
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -278,7 +345,11 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send(200, _json_bytes({"token": self.hub_server.token or ""}))
             return
         if path == "/api/snapshot":
-            self._send(200, _json_bytes(snapshot()))
+            snap = snapshot()
+            quota_doc = _snapshot_quota_summary()
+            if quota_doc is not None:
+                snap["quotaSummary"] = quota_doc
+            self._send(200, _json_bytes(snap))
             return
         if path == "/api/review-settings":
             self._send(200, _json_bytes(review_settings.document(state_dir())))
@@ -294,13 +365,22 @@ class HubHandler(BaseHTTPRequestHandler):
                         store=ctx["store"],
                         error=ctx["readError"],
                         models_map=ctx["modelsMap"],
+                        quota_summary=ctx.get("quotaSummary"),
+                        catalog_info={"source": ctx.get("catalogSource"), "liveError": ctx.get("liveError")},
+                        host_models_doc=ctx.get("hostModels"),
                     )
                 ),
             )
             return
+        if path == "/api/host-models":
+            self._send(200, _json_bytes(host_models.discover_all(state_dir=state_dir())))
+            return
         if path == "/api/muse-browser":
             console_port = self.hub_server.server_address[1]
             self._send(200, _json_bytes(muse_browser.document(state_dir(), console_port=console_port)))
+            return
+        if path == "/api/agent-paths":
+            self._send(200, _json_bytes(agent_paths.document(state_dir())))
             return
         if path == "/api/components":
             try:
@@ -404,7 +484,22 @@ class HubHandler(BaseHTTPRequestHandler):
                 root = state_dir()
                 saved = custom_models.save_store(root, payload)
                 ctx = _custom_models_context(root, store=saved, try_live=False)
-                self._send(200, _json_bytes(custom_models.document(root, store=saved, models_map=ctx["modelsMap"])))
+                self._send(200, _json_bytes(custom_models.document(
+                    root,
+                    store=saved,
+                    models_map=ctx["modelsMap"],
+                    quota_summary=ctx.get("quotaSummary"),
+                    catalog_info={"source": ctx.get("catalogSource"), "liveError": ctx.get("liveError")},
+                    host_models_doc=ctx.get("hostModels"),
+                )))
+                return
+            if path == "/api/custom-models/fetch-models":
+                root = state_dir()
+                self._send(200, _json_bytes(custom_models.fetch_provider_models(root, payload)))
+                return
+            if path == "/api/custom-models/test-provider":
+                root = state_dir()
+                self._send(200, _json_bytes(custom_models.test_provider_connection(root, payload)))
                 return
             if path == "/api/custom-models/sync-powertools":
                 if payload != {}:
@@ -412,7 +507,14 @@ class HubHandler(BaseHTTPRequestHandler):
                 root = state_dir()
                 saved, sync_stats = custom_models.sync_powertools(root)
                 ctx = _custom_models_context(root, store=saved, try_live=False)
-                doc = custom_models.document(root, store=saved, models_map=ctx["modelsMap"])
+                doc = custom_models.document(
+                    root,
+                    store=saved,
+                    models_map=ctx["modelsMap"],
+                    quota_summary=ctx.get("quotaSummary"),
+                    catalog_info={"source": ctx.get("catalogSource"), "liveError": ctx.get("liveError")},
+                    host_models_doc=ctx.get("hostModels"),
+                )
                 doc["sync"] = sync_stats
                 self._send(200, _json_bytes(doc))
                 return
@@ -437,14 +539,32 @@ class HubHandler(BaseHTTPRequestHandler):
                     probe_records=[],
                     custom_store=ctx["store"],
                     include_host_native=ctx["includeNative"],
+                    quota_context=ctx.get("quotaSummary"),
+                    catalog_source=ctx.get("catalogSource"),
                 )
-                doc = custom_models.document(root, store=ctx["store"], error=ctx["readError"], models_map=ctx["modelsMap"])
+                doc = custom_models.document(
+                    root,
+                    store=ctx["store"],
+                    error=ctx["readError"],
+                    models_map=ctx["modelsMap"],
+                    quota_summary=ctx.get("quotaSummary"),
+                    catalog_info={"source": ctx.get("catalogSource"), "liveError": ctx.get("liveError")},
+                    host_models_doc=ctx.get("hostModels"),
+                )
                 self._send(200, _json_bytes({"route": route_doc, "document": doc}))
                 return
             if path == "/api/host-snapshots":
                 result = write_snapshot(state_dir(), payload)
                 self._send(200, _json_bytes({"harness": result["harness"], "status": result["status"],
                                             "observedAt": result["observedAt"], "expiresAt": result["expiresAt"]}))
+                return
+            if path == "/api/agent-paths":
+                root = state_dir()
+                saved = agent_paths.save_store(root, payload)
+                self._send(200, _json_bytes(agent_paths.document(root, store=saved)))
+                return
+            if path == "/api/agent-paths/diagnose":
+                self._send(200, _json_bytes(agent_paths.diagnose(state_dir(), payload)))
                 return
             if path == "/api/projects":
                 project = payload.get("path") if isinstance(payload, dict) else None

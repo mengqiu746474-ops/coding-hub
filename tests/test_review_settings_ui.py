@@ -295,6 +295,10 @@ const councilDoc = {
 context.councilDoc = councilDoc;
 run("renderReviewSettings(councilDoc, { statusMessage: 'ok' })");
 assert.equal(element('review-council-enabled').checked, false);
+assert.match(element('review-model').textContent, /自动模式下不可选.*切换到「手动」后选择/);
+assert.match(element('review-model').textContent, /local-pro · 本地模型池/);
+assert.match(element('review-model').textContent, /prov_1::gpt-6\.2-astra · 自定义 API 池/);
+assert.match(element('review-model-list').textContent, /local-pro.*本地模型池.*可作最终审查/);
 assert.match(element('review-council-seats-preview').textContent, /gpt-6\.2-astra.*自定义 API 池/);
 element('review-council-enabled').checked = true;
 element('review-council-enabled').listeners.change?.({ target: element('review-council-enabled') });

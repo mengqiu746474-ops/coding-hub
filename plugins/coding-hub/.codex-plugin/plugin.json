@@ -1,11 +1,11 @@
 {
   "name": "coding-hub",
   "version": "0.7.0",
-  "description": "编程综合体统一运行控制台：自动团队、模型路由、Muse 遥测及 Codex、WorkBuddy、Claude Code 的独立项目和状态采集，明确显示连接与采集边界。",
+  "description": "任务路由统一运行控制台：自动团队、额度感知模型路由、Muse 遥测及 Codex、Antigravity、WorkBuddy、Claude Code 的独立项目和状态采集，明确显示连接与采集边界。",
   "hooks": "./.codex-plugin/hooks.json",
   "skills": "./skills/",
   "interface": {
     "category": "Productivity",
-    "displayName": "Coding Hub"
+    "displayName": "任务路由"
   }
 }

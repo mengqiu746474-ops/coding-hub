@@ -35,6 +35,8 @@ const componentNames = {
 
 const reviewCatalogNames = {
   live: "实时目录",
+  custom: "自定义与宿主实时目录",
+  "host-native": "宿主原生实时目录",
   cached: "缓存目录",
   local: "本地目录",
   unavailable: "目录不可用",
@@ -113,6 +115,10 @@ const state = {
   customModelsLoaded: false,
   customModelsLoading: false,
   customModelsBusy: "",
+  customFetchedModelMeta: {},
+  agentPathsDoc: null,
+  agentPathsLoaded: false,
+  agentPathsBusy: "",
 };
 
 for (const field of countFields) field.toggleAttribute("data-missing", true);
@@ -218,7 +224,7 @@ function updateView() {
   const [title, description] = viewDescriptions[view];
   el("view-title").textContent = title;
   el("view-description").textContent = description;
-  document.title = title + " · 编程综合体";
+  document.title = title + " · 任务路由";
   for (const name of Object.keys(viewDescriptions)) el("view-" + name).hidden = name !== view;
   for (const link of viewLinks) {
     if (link.dataset.viewLink === view) link.setAttribute("aria-current", "page");
@@ -226,6 +232,9 @@ function updateView() {
   }
   if (view === "custom-models" && state.ready && !state.customModelsLoaded && !state.customModelsBusy && !state.customModelsLoading) {
     loadCustomModels();
+  }
+  if (view === "projects" && state.ready && !state.agentPathsLoaded && !state.agentPathsBusy) {
+    loadAgentPaths();
   }
 }
 
@@ -326,6 +335,79 @@ function harnessLabel(record) {
   return harness ? "软件 " + harness : "";
 }
 
+const phaseLabels = {
+  waiting: ["等待首字", "neutral"],
+  "waiting-model": ["等待首字", "neutral"],
+  thinking: ["思考中", "positive"],
+  streaming: ["生成中", "positive"],
+  tool: ["执行工具", "positive"],
+  retrying: ["重试中", "warning"],
+  subagent: ["子代理中", "positive"],
+  background: ["后台任务", "neutral"],
+  running: ["运行中", "positive"],
+  completed: ["已完成", "neutral"],
+  failed: ["已失败", "warning"],
+};
+
+function formatClockSeconds(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const total = Math.floor(seconds);
+  if (total < 60) return total + "s";
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  if (mins < 60) return mins + "m " + String(secs).padStart(2, "0") + "s";
+  const hours = Math.floor(mins / 60);
+  return hours + "h " + String(mins % 60).padStart(2, "0") + "m";
+}
+
+function phaseBadge(record) {
+  if (!record || typeof record !== "object") return null;
+  const parts = [];
+  let tone = "neutral";
+  if (typeof record.phase === "string" && record.phase) {
+    const [text, pTone] = Object.hasOwn(phaseLabels, record.phase) ? phaseLabels[record.phase] : [record.phase, "neutral"];
+    tone = pTone;
+    parts.push(record.phaseDetail ? `${text}：${record.phaseDetail}` : text);
+  }
+  if (Number.isInteger(record.step) && record.step > 0) {
+    parts.push(Number.isInteger(record.maxSteps) && record.maxSteps >= record.step
+      ? `步骤 ${record.step}/${record.maxSteps}`
+      : `步骤 ${record.step}`);
+  }
+  if (Number.isInteger(record.elapsedSeconds) && record.elapsedSeconds >= 0) {
+    parts.push("用时 " + formatClockSeconds(record.elapsedSeconds));
+  }
+  if (!parts.length) return null;
+  const badge = node("span", parts.join(" · "), "phase-badge");
+  badge.dataset.tone = tone;
+  return badge;
+}
+
+function stallBadge(record) {
+  if (!record || record.stallSuspected !== true) return null;
+  const dur = Number.isInteger(record.silentSeconds) ? `（静默 ${formatClockSeconds(record.silentSeconds)}）` : "";
+  const badge = node("span", `疑似静默断流${dur} · 仅预警`, "stall-badge");
+  badge.setAttribute("title", "超过 90 秒未检测到新输出或步骤推进；仅展示只读预警，不会自动强杀或取消宿主原生任务。");
+  return badge;
+}
+
+function activityTrailNode(trail) {
+  if (!Array.isArray(trail) || !trail.length) return null;
+  const list = node("ul", undefined, "activity-trail");
+  for (const item of trail.slice(-6)) {
+    if (!item || typeof item !== "object" || !item.label) continue;
+    const chip = node("li", undefined, "activity-chip");
+    chip.dataset.status = item.status || "unknown";
+    const dur = item.status === "running"
+      ? "执行中"
+      : (Number.isInteger(item.durationMs) ? (item.durationMs < 1000 ? `${item.durationMs}ms` : `${(item.durationMs / 1000).toFixed(1)}s`) : "");
+    chip.append(node("span", item.label));
+    if (dur) chip.append(node("span", dur));
+    list.append(chip);
+  }
+  return list.children.length ? list : null;
+}
+
 function routeBadge(labelValue) {
   if (!labelValue) return null;
   return node("span", labelValue, "selection-badge");
@@ -383,6 +465,10 @@ function agentRow(agent) {
   );
   const status = node("td");
   status.append(statusDot(agent.status));
+  const pBadge = phaseBadge(agent);
+  if (pBadge) status.append(pBadge);
+  const sBadge = stallBadge(agent);
+  if (sBadge) status.append(sBadge);
   const unknown = unknownActivityDetail(agent, false);
   if (unknown) status.append(node("span", unknown, "table-detail"));
   row.append(status, pairedCell(dateLabel(agent.startedAt), dateLabel(agent.heartbeatAt)));
@@ -401,6 +487,12 @@ function agentCard(agent) {
     node("p", "项目 " + display(agent.project), "detail"),
     node("p", "开始 " + dateLabel(agent.startedAt) + " · 最近心跳 " + dateLabel(agent.heartbeatAt), "detail"),
   );
+  const pBadge = phaseBadge(agent);
+  if (pBadge) card.append(pBadge);
+  const sBadge = stallBadge(agent);
+  if (sBadge) card.append(sBadge);
+  const trail = activityTrailNode(agent.recentActivity);
+  if (trail) card.append(trail);
   const unknown = unknownActivityDetail(agent, false);
   if (unknown) card.append(node("p", unknown, "detail"));
   const badge = routeBadge(agent.selectionLabel);
@@ -493,6 +585,12 @@ function projectAgent(agent) {
   const identity = node("div", undefined, "tree-agent-identity");
   identity.append(node("span", firstDisplay(agent.agentName, agent.agentNickname, agent.agentId) || "未命名子代理", "tree-agent-name"));
   if (agent.role) identity.append(node("span", agent.role, "tree-agent-role"));
+  const pBadge = phaseBadge(agent);
+  if (pBadge) identity.append(pBadge);
+  const sBadge = stallBadge(agent);
+  if (sBadge) identity.append(sBadge);
+  const trail = activityTrailNode(agent.recentActivity);
+  if (trail) identity.append(trail);
   const unknown = unknownActivityDetail(agent);
   if (unknown) identity.append(node("span", unknown, "tree-agent-role"));
   const model = node("div", undefined, "tree-agent-model");
@@ -533,6 +631,12 @@ function projectGroup(project, index, compact = false, bucket = "active") {
     if (detail) title.append(node("p", detail, "task-model identifier"));
     const unknown = unknownActivityDetail(chat);
     if (unknown) title.append(node("p", unknown, "task-model"));
+    const chatPhase = phaseBadge(chat);
+    if (chatPhase) title.append(chatPhase);
+    const chatStall = stallBadge(chat);
+    if (chatStall) title.append(chatStall);
+    const chatTrail = activityTrailNode(chat.recentActivity);
+    if (chatTrail) title.append(chatTrail);
     heading.append(title, statusDot(chat.status || "unobserved"));
     section.append(heading);
     const children = Array.isArray(chat.agents) ? chat.agents : [];
@@ -648,6 +752,10 @@ function recentAgent(agent) {
     node("h3", display(agent.agentId), "identifier"),
     node("p", [label(sourceNames, agent.source), modelDetail(agent) || display(agent.model), harnessLabel(agent)].filter(Boolean).join(" · "), "detail"),
   );
+  const pBadge = phaseBadge(agent);
+  if (pBadge) identity.append(pBadge);
+  const sBadge = stallBadge(agent);
+  if (sBadge) identity.append(sBadge);
   const unknown = unknownActivityDetail(agent);
   if (unknown) identity.append(node("p", unknown, "detail"));
   const badge = routeBadge(agent.selectionLabel);
@@ -751,6 +859,110 @@ function renderHostSources(sources) {
   showCollection("host-sources", "host-sources-empty", rows, "尚未取得软件采集状态。");
 }
 
+function quotaPillNode(winLabel, bucket) {
+  const pct = Number.isFinite(bucket?.pct) ? bucket.pct : null;
+  const pill = node("span", undefined, "quota-pill");
+  pill.dataset.tone = bucket?.tone || "unknown";
+  pill.append(
+    node("span", winLabel),
+    node("strong", pct !== null ? `${pct}%` : (bucket?.isReset ? "已重置" : dash)),
+  );
+  if (pct !== null) {
+    const bar = node("span", undefined, "quota-pill-bar");
+    if (bar.style) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    pill.append(bar);
+  }
+  return pill;
+}
+
+function quotaGroupsNode(hn) {
+  const groups = Object.values(hn?.groups || {});
+  if (!groups.length) return null;
+  const list = node("div", undefined, "quota-group-list");
+  for (const group of groups) {
+    const gRow = node("div", undefined, "quota-group-row");
+    const gLabel = node("div", undefined, "quota-group-label");
+    gLabel.append(node("span", group.label || group.group));
+    if (group.weeklyTight) {
+      const tight = node("span", "周限吃紧", "quota-tight-note");
+      tight.dataset.tone = group.displayTone || "warning";
+      gLabel.append(tight);
+    }
+    gRow.append(gLabel);
+    const pills = node("div", undefined, "quota-pill-row");
+    if (group.fiveHour) pills.append(quotaPillNode("5h", group.fiveHour));
+    if (group.weekly) pills.append(quotaPillNode("周", group.weekly));
+    gRow.append(pills);
+    list.append(gRow);
+  }
+  return list;
+}
+
+function buildGatewayQuotaCard(gw) {
+  if (!gw || !gw.configured) return null;
+  const gwCard = node("article", undefined, "quota-card");
+  const gwHead = node("div", undefined, "quota-card-head");
+  gwHead.append(node("strong", "本地网关 (WorkBuddy2API / Codex)"));
+  const gwStateText = gw.accountsReady === 0 ? "无就绪账号" : (gw.tone === "warning" ? "限流/到期提醒" : (gw.available ? "可用" : "离线/未连通"));
+  const gwState = node("span", gwStateText, "status-dot");
+  gwState.dataset.tone = gw.tone === "critical" ? "negative" : (gw.tone === "warning" ? "warning" : (gw.tone === "ok" ? "positive" : "neutral"));
+  gwHead.append(gwState);
+  gwCard.append(gwHead);
+  const gwLines = [];
+  if (gw.accountsReady != null) gwLines.push(`就绪账号 ${gw.accountsReady}`);
+  if (gw.rateLimited10m != null) gwLines.push(`10m 限流 ${gw.rateLimited10m}`);
+  if (gw.expiringPriority != null) gwLines.push(`即将到期 ${gw.expiringPriority}`);
+  if (gw.balance && gw.balance.remainingPct != null) gwLines.push(`余额 ${Math.round(gw.balance.remainingPct)}%`);
+  gwCard.append(node("p", gwLines.length ? gwLines.join(" · ") : (gw.reason || "暂未采集到网关状态"), "detail"));
+  return gwCard;
+}
+
+function buildCustomPoolCard(cp) {
+  if (!cp) return null;
+  const cpCard = node("article", undefined, "quota-card");
+  const cpHead = node("div", undefined, "quota-card-head");
+  cpHead.append(node("strong", "自定义 API 池"));
+  const cpText = cp.enabledProviders > 0 ? `${cp.enabledProviders} 渠道 / ${cp.enabledModels || 0} 模型` : "未启用";
+  const cpState = node("span", cpText, "status-dot");
+  cpState.dataset.tone = cp.tone === "critical" ? "negative" : (cp.tone === "warning" ? "warning" : (cp.tone === "ok" ? "positive" : "neutral"));
+  cpHead.append(cpState);
+  cpCard.append(cpHead);
+  const cpDetail = cp.blockedProviders > 0
+    ? `其中 ${cp.blockedProviders} 个渠道认证受阻`
+    : (cp.degradedProviders > 0 ? `其中 ${cp.degradedProviders} 个渠道存在冷却降级` : (cp.enabledProviders > 0 ? "自定义 API 已启用，默认与当前宿主本地模型混合路由" : "未启用自定义 API 时默认仅走当前宿主本地模型"));
+  cpCard.append(node("p", cpDetail, "detail"));
+  return cpCard;
+}
+
+function renderQuotaSummary(quotaSummary) {
+  const cards = [];
+  if (quotaSummary && typeof quotaSummary === "object") {
+    const hn = quotaSummary.hostNative || {};
+    const hnCard = node("article", undefined, "quota-card");
+    const hnHead = node("div", undefined, "quota-card-head");
+    const hostLabel = hn.currentHostName ? `宿主原生 (${hn.currentHostName})` : "宿主原生 (Antigravity)";
+    hnHead.append(node("strong", hostLabel));
+    const hnState = node("span", hn.minPct != null ? `最低 ${hn.minPct}%` : (hn.available ? "等待新采样" : "未检测到采样"), "status-dot");
+    hnState.dataset.tone = hn.overallTone === "critical" ? "negative" : (hn.overallTone === "warning" ? "warning" : (hn.overallTone === "ok" ? "positive" : "neutral"));
+    hnHead.append(hnState);
+    hnCard.append(hnHead);
+    const groupList = quotaGroupsNode(hn);
+    if (groupList) {
+      hnCard.append(groupList);
+    } else {
+      hnCard.append(node("p", "未读到 Powertools quota-samples.json 采样。", "detail"));
+    }
+    cards.push(hnCard);
+
+    const gwCard = buildGatewayQuotaCard(quotaSummary.localGateway);
+    if (gwCard) cards.push(gwCard);
+
+    const cpCard = buildCustomPoolCard(quotaSummary.customPool);
+    if (cpCard) cards.push(cpCard);
+  }
+  showCollection("overview-quota", "overview-quota-empty", cards, "尚未读取到多池额度样本。");
+}
+
 function renderSnapshot(data) {
   const collection = nativeCollection(data);
   const complete = collection.status === "connected" && (collection.complete === true || collection.complete === undefined);
@@ -761,6 +973,7 @@ function renderSnapshot(data) {
     field.toggleAttribute("data-missing", value === dash);
   }
   renderNativeCollection(collection, complete);
+  renderQuotaSummary(data.quotaSummary);
   renderHostSources(data.hostSources);
 
   const recent = [...data.agents]
@@ -1092,7 +1305,7 @@ function upstreamComponentCard(component) {
     if (typeof feature === "string" && feature.trim()) features.append(node("li", feature));
   }
   if (features.childElementCount) card.append(features);
-  if (component.hubUsage) card.append(node("p", "在综合体中：" + component.hubUsage, "component-usage"));
+  if (component.hubUsage) card.append(node("p", "在任务路由中：" + component.hubUsage, "component-usage"));
   const update = node("section", undefined, "component-update-summary");
   update.append(node("h4", "更新后有什么变化"));
   update.append(node("p", component.updateSummary || "尚未检查上游更新。点击“检查更新”后，这里会显示实际变更与可能影响。"));
@@ -1188,8 +1401,17 @@ function normalizeReviewSettings(payload) {
   };
   const models = (Array.isArray(payload.models) ? payload.models : [])
     .map(model => model && typeof model === "object" && typeof model.id === "string" && model.id.trim()
-      ? { id: model.id.trim(), eligible: model.eligible === true,
-        reason: typeof model.reason === "string" ? model.reason : "" }
+      ? {
+        id: model.id.trim(),
+        eligible: model.eligible === true,
+        reason: typeof model.reason === "string" ? model.reason : "",
+        displayName: typeof model.displayName === "string" ? model.displayName : "",
+        pool: typeof model.pool === "string" ? model.pool : "",
+        channel: typeof model.channel === "string" ? model.channel : "",
+        host: typeof model.host === "string" ? model.host : "",
+        hostName: typeof model.hostName === "string" ? model.hostName : "",
+        modelSource: typeof model.modelSource === "string" ? model.modelSource : "",
+      }
       : null)
     .filter(Boolean);
   const catalog = payload.catalog && typeof payload.catalog === "object" ? payload.catalog : {};
@@ -1233,20 +1455,63 @@ function setReviewStatus(message, tone = "neutral") {
   status.hidden = !message;
 }
 
+function hostNativeShortTag(modelOrId) {
+  const host = typeof modelOrId === "object" && modelOrId ? String(modelOrId.host || "").trim().toLowerCase() : "";
+  const explicitLabel = typeof modelOrId === "object" && modelOrId ? (modelOrId.hostShortLabel || "") : "";
+  if (explicitLabel) return explicitLabel;
+  const raw = typeof modelOrId === "object" && modelOrId ? String(modelOrId.id || "") : String(modelOrId || "");
+  if (host === "workbuddy" || raw.startsWith("host-native/workbuddy/")) return "WorkBuddy 本地";
+  if (host === "codex" || raw.startsWith("host-native/codex/")) return "Codex 本地";
+  if (host === "pi" || raw.startsWith("host-native/pi/")) return "Pi 本地";
+  if (host === "claude-code" || raw.startsWith("host-native/claude-code/")) return "Claude Code 本地";
+  return "宿主原生 · Antigravity";
+}
+
+function reviewModelPoolTag(modelOrId) {
+  const modelId = typeof modelOrId === "object" && modelOrId ? modelOrId.id : modelOrId;
+  const channel = typeof modelOrId === "object" && modelOrId ? modelOrId.channel : "";
+  const explicitPool = typeof modelOrId === "object" && modelOrId ? modelOrId.pool : "";
+  if (channel === "host-native" || String(modelId || "").startsWith("host-native/")) {
+    return hostNativeShortTag(modelOrId);
+  }
+  if (explicitPool === "custom") return "自定义 API 池";
+  const doc = state.reviewCouncil;
+  if (doc) {
+    const cand = (doc.candidates || []).find(item => item && item.id === modelId);
+    if (cand) {
+      if (cand.channel === "host-native") return hostNativeShortTag(cand);
+      if (cand.pool) return councilPoolLabel(cand.pool);
+    }
+  }
+  if (!doc && !explicitPool) return "";
+  return String(modelId || "").includes("::") ? "自定义 API 池" : "本地模型池";
+}
+
 function renderReviewModels(models) {
+  const ordered = [...models].sort((a, b) => {
+    const an = (a.channel === "host-native" || String(a.id).startsWith("host-native/")) ? 0 : 1;
+    const bn = (b.channel === "host-native" || String(b.id).startsWith("host-native/")) ? 0 : 1;
+    return an - bn;
+  });
   const select = el("review-model");
-  const placeholder = node("option", "从目录选择模型");
+  const placeholder = node("option", reviewMode() === "manual" ? "从目录选择模型" : "自动模式下不可选（切换到「手动」后选择）");
   placeholder.value = "";
-  select.replaceChildren(placeholder, ...models.map(model => {
-    const option = node("option", model.id + (model.eligible ? "" : " · 不适合"));
+  select.replaceChildren(placeholder, ...ordered.map(model => {
+    const poolTag = reviewModelPoolTag(model);
+    const titleText = model.displayName ? `${model.displayName}（${model.id}）` : model.id;
+    const labelText = titleText + (poolTag ? " · " + poolTag : "") + (model.eligible ? "" : " · 不适合");
+    const option = node("option", labelText);
     option.value = model.id;
     return option;
   }));
 
-  const rows = models.map(model => {
+  const rows = ordered.map(model => {
     const row = node("li", undefined, "review-model-item");
     const identity = node("div", undefined, "review-model-identity");
-    identity.append(node("strong", model.id, "identifier"));
+    const titleText = model.displayName ? `${model.displayName}（${model.id}）` : model.id;
+    identity.append(node("strong", titleText, "identifier"));
+    const poolTag = reviewModelPoolTag(model);
+    if (poolTag) identity.append(node("span", poolTag, "review-council-pool-tag"));
     const state = node("span", model.eligible ? "可作最终审查" : "不适合最终审查", "review-model-state");
     state.dataset.tone = model.eligible ? "positive" : "warning";
     identity.append(state);
@@ -1294,7 +1559,12 @@ function updateReviewModelWarning() {
 
 function syncReviewModelControls() {
   const manual = reviewMode() === "manual";
-  el("review-model").disabled = !manual;
+  const select = el("review-model");
+  select.disabled = !manual;
+  const firstOption = select.children && select.children[0];
+  if (firstOption && firstOption.value === "") {
+    firstOption.textContent = manual ? "从目录选择模型" : "自动模式下不可选（切换到「手动」后选择）";
+  }
   el("review-custom-model").disabled = !manual;
 }
 
@@ -1563,13 +1833,13 @@ async function loadReviewSettings() {
   }
 }
 
-async function reviewMutation(path, body) {
+async function reviewMutation(path, body, timeoutMs = 10000) {
   const token = await managementAccess();
   if (!token) throw new Error("无法取得本机管理令牌。");
   const options = {
     method: "POST",
     headers: { "X-Coding-Hub-Token": token },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(timeoutMs),
   };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
@@ -2233,8 +2503,17 @@ function setCustomModelsBusy(busy) {
   state.customModelsBusy = busy;
   el("custom-sync-powertools").disabled = Boolean(busy);
   el("custom-route-preview").disabled = Boolean(busy);
+  el("custom-provider-test").disabled = Boolean(busy);
+  el("custom-provider-fetch").disabled = Boolean(busy);
   el("custom-provider-save").disabled = Boolean(busy);
   el("custom-split-save").disabled = Boolean(busy);
+}
+
+function setCustomProviderTestResult(message, tone = "neutral") {
+  const box = el("custom-provider-test-result");
+  box.textContent = message;
+  box.dataset.tone = tone;
+  box.hidden = !message;
 }
 
 function parseModelMappingInput(text) {
@@ -2293,35 +2572,113 @@ function renderCustomProvidersList(store) {
       item.append(node("p", "模型：" + prov.models.slice(0, 12).join(", ") + (prov.models.length > 12 ? " …" : ""), "review-model-reason"));
     }
     const actions = node("div", undefined, "muse-actions");
+    const testBtn = node("button", "测试连接");
+    testBtn.type = "button";
+    testBtn.dataset.customProviderTest = prov.id;
+    const syncBtn = node("button", "同步模型");
+    syncBtn.type = "button";
+    syncBtn.dataset.customProviderSync = prov.id;
+    const editBtn = node("button", "编辑");
+    editBtn.type = "button";
+    editBtn.dataset.customProviderEdit = prov.id;
     const toggleBtn = node("button", prov.enabled === false ? "启用" : "停用");
     toggleBtn.type = "button";
     toggleBtn.dataset.customProviderToggle = prov.id;
     const delBtn = node("button", "删除");
     delBtn.type = "button";
     delBtn.dataset.customProviderDelete = prov.id;
-    actions.append(toggleBtn, delBtn);
+    actions.append(testBtn, syncBtn, editBtn, toggleBtn, delBtn);
     item.append(actions);
     return item;
   });
   showCollection("custom-provider-list", "custom-providers-empty", rows, "尚未配置自定义供应商或模型。");
 }
 
+function renderHostModelsSummary(doc) {
+  const box = el("custom-host-models-summary");
+  if (!box) return;
+  const hostModelsDoc = doc?.hostModels || {};
+  const activeHost = hostModelsDoc.activeHost
+    || (Array.isArray(hostModelsDoc.hosts) ? (hostModelsDoc.hosts.find(h => h.isCurrent) || hostModelsDoc.hosts[0]) : null);
+  const quotaSummary = doc?.quotaSummary || null;
+  if (!activeHost && !quotaSummary) {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+
+  const cards = [];
+  const hostId = activeHost?.host || hostModelsDoc.currentHost || "antigravity";
+  const hostName = activeHost?.hostName || "宿主原生";
+  const hn = quotaSummary?.hostNative || {};
+  const planCard = node("article", undefined, "quota-card");
+  const planHead = node("div", undefined, "quota-card-head");
+  planHead.append(node("strong", `本地套餐与额度 · ${hostName}`));
+  const hasQuotaPct = hostId === "antigravity" && hn.minPct != null;
+  const planBadgeText = hasQuotaPct
+    ? `最低 ${hn.minPct}%`
+    : (activeHost?.available ? `已识别 ${activeHost.modelCount || 0} 个模型` : (activeHost?.installed ? "已识别 · 无模型" : "未配置"));
+  const planBadge = node("span", planBadgeText, "status-dot");
+  planBadge.dataset.tone = hasQuotaPct
+    ? (hn.overallTone === "critical" ? "negative" : (hn.overallTone === "warning" ? "warning" : "positive"))
+    : (activeHost?.available ? "positive" : "neutral");
+  planHead.append(planBadge);
+  planCard.append(planHead);
+
+  if (hostId === "antigravity") {
+    const groupList = quotaGroupsNode(hn);
+    if (groupList) {
+      planCard.append(groupList);
+    } else {
+      planCard.append(node("p", "未读到本机 Antigravity 实时额度采样；仍使用已识别的宿主模型。", "detail"));
+    }
+  } else if (activeHost?.defaultModel) {
+    planCard.append(node("p", `当前默认模型：${activeHost.defaultModel}${activeHost.reason ? ` · ${activeHost.reason}` : ""}`, "detail"));
+  } else if (activeHost?.reason) {
+    planCard.append(node("p", activeHost.reason, "detail"));
+  }
+
+  const activeModels = Array.isArray(activeHost?.models) ? activeHost.models : [];
+  if (activeModels.length) {
+    const names = activeModels
+      .slice(0, 6)
+      .map(m => (hostId === "antigravity" ? (m.displayName || m.upstreamModel || m.id) : (m.upstreamModel || m.displayName || m.id)))
+      .join("、");
+    planCard.append(node("p", `可用模型（${activeModels.length}）：${names}${activeModels.length > 6 ? " …" : ""}`, "detail"));
+  }
+  cards.push(planCard);
+
+  const gwCard = buildGatewayQuotaCard(quotaSummary?.localGateway);
+  if (gwCard) cards.push(gwCard);
+
+  const cpCard = buildCustomPoolCard(quotaSummary?.customPool);
+  if (cpCard) cards.push(cpCard);
+
+  box.replaceChildren(...cards);
+  box.hidden = false;
+}
+
 function renderCustomPoolModels(pools) {
   const items = [];
-  for (const [labelText, tone, list] of [
-    ["自定义模型池", "positive", pools?.custom || []],
-    ["本机网关自有池", "neutral", pools?.localGateway || []],
-    ["宿主自有模型档位", "neutral", pools?.hostNative || []],
+  for (const [defaultLabel, tone, list] of [
+    ["宿主原生", "positive", pools?.hostNative || []],
+    ["自定义 API 池", "positive", pools?.custom || []],
+    ["本机实时网关池", "neutral", pools?.localGateway || []],
   ]) {
-    for (const model of list.slice(0, 20)) {
+    for (const model of list.slice(0, 120)) {
       const row = node("li", undefined, "review-model-item");
       const head = node("div", undefined, "review-model-identity");
-      head.append(node("strong", model.id, "identifier"));
-      const badge = node("span", `${labelText} · ${model.executionTransport}`, "review-model-state");
+      const titleText = model.displayName && model.displayName !== model.id ? `${model.displayName}（${model.id}）` : model.id;
+      head.append(node("strong", titleText, "identifier"));
+      const groupLabel = (model.channel === "host-native" || String(model.id || "").startsWith("host-native/"))
+        ? hostNativeShortTag(model)
+        : defaultLabel;
+      const badge = node("span", `${groupLabel} · ${model.executionTransport}`, "review-model-state");
       badge.dataset.tone = tone;
       head.append(badge);
       row.append(head);
-      row.append(node("p", `渠道 ${model.channel} · 上游 ${model.upstreamModel || model.id} · 协议 ${model.protocol}`, "review-model-reason"));
+      const srcSuffix = model.modelSource ? ` · 来源 ${model.modelSource}` : "";
+      row.append(node("p", `渠道 ${model.channel} · 上游 ${model.upstreamModel || model.id} · 协议 ${model.protocol}${srcSuffix}`, "review-model-reason"));
       items.push(row);
     }
   }
@@ -2338,7 +2695,22 @@ function renderCustomModelsDoc(doc, { statusMessage = "", statusTone = "neutral"
     ? `已检测到 Powertools 配置：${ptProviders.length} 个供应商（${ptProviders.map(p => p.name).join("、") || "无"}）`
     : (pt.error || "未检测到本机 Powertools 自定义供应商文件。");
   const counts = doc.pools?.counts || {};
-  el("custom-pool-summary").textContent = `当前池统计：自定义模型 ${counts.custom || 0} · 本机网关 ${counts.localGateway || 0} · 宿主自有 ${counts.hostNative || 0}`;
+  el("custom-pool-summary").textContent = `当前实时池统计：自定义模型 ${counts.custom || 0} · 本机实时网关 ${counts.localGateway || 0} · 宿主原生 ${counts.hostNative || 0}`;
+  const activeHost = doc.hostModels?.activeHost
+    || (Array.isArray(doc.hostModels?.hosts) ? (doc.hostModels.hosts.find(h => h.isCurrent) || doc.hostModels.hosts[0]) : null);
+  const hostText = activeHost
+    ? `当前自动识别宿主 ${activeHost.hostName} (${activeHost.modelCount || counts.hostNative || 0})`
+    : "当前宿主原生模型";
+  const catSrc = doc.catalogInfo?.source;
+  const liveErr = doc.catalogInfo?.liveError;
+  if (catSrc === "live") {
+    el("custom-catalog-origin").textContent = `当前仅展示实时可用目录：${hostText}、已保存自定义渠道与本机实时网关（已隐藏离线历史快照）。`;
+  } else if (catSrc === "live-error") {
+    el("custom-catalog-origin").textContent = `本机实时网关拉取失败（${liveErr || "连接异常"}），已隐藏离线历史快照；当前展示 ${hostText} 与已配置自定义渠道。`;
+  } else {
+    el("custom-catalog-origin").textContent = `当前仅展示实时可用模型：${hostText} 与已配置自定义渠道（已隐藏离线历史快照）。`;
+  }
+  renderHostModelsSummary(doc);
   renderCustomProvidersList(doc.store);
   renderCustomRolePools(doc.store?.splitPolicy);
   renderCustomPoolModels(doc.pools);
@@ -2426,6 +2798,120 @@ async function previewCustomSplitRoute() {
   }
 }
 
+function collectCustomProviderTestPayload() {
+  const id = el("custom-provider-id").value.trim();
+  const protocol = el("custom-provider-protocol").value;
+  const baseUrl = el("custom-provider-baseurl").value.trim();
+  const tokenEnv = el("custom-provider-tokenenv").value.trim() || null;
+  const apiKey = el("custom-provider-apikey").value.trim();
+  const models = el("custom-provider-models").value.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
+  if (!baseUrl && !id) throw new Error("请先填写接口地址（或选择已有渠道 ID）。");
+  const payload = { protocol, baseUrl, tokenEnv, models };
+  if (id) payload.providerId = id;
+  if (apiKey) payload.apiKey = apiKey;
+  return payload;
+}
+
+async function testCustomProviderConnection(overridePayload = null) {
+  if (!state.ready || state.customModelsBusy) return;
+  try {
+    const payload = overridePayload || collectCustomProviderTestPayload();
+    setCustomModelsBusy("test");
+    setCustomProviderTestResult("正在测试连接与对话探针...", "neutral");
+    const result = await reviewMutation("/api/custom-models/test-provider", payload, 25000);
+    if (!result.ok) {
+      let msg = "连接失败：" + (result.error || "上游返回错误");
+      if (result.modelsOk && Array.isArray(result.modelsPreview) && result.modelsPreview.length) {
+        msg += "｜已发现模型示例：" + result.modelsPreview.slice(0, 8).join(", ") + "（可先点「同步上游模型」导入后保存或调整顺序）";
+      }
+      setCustomProviderTestResult(msg, "negative");
+      setCustomModelsStatus("自定义渠道测试连接失败。", "negative");
+      return;
+    }
+    setCustomProviderTestResult(result.message || "连接测试通过。", "positive");
+    setCustomModelsStatus("自定义渠道连接测试通过。", "positive");
+  } catch (error) {
+    const msg = error?.message || "测试请求参数有误。";
+    setCustomProviderTestResult(msg, "negative");
+    setCustomModelsStatus(msg, "negative");
+  } finally {
+    setCustomModelsBusy("");
+  }
+}
+
+async function fetchCustomProviderUpstreamModels() {
+  if (!state.ready || state.customModelsBusy) return;
+  try {
+    const payload = collectCustomProviderTestPayload();
+    setCustomModelsBusy("fetch");
+    setCustomProviderTestResult("正在从上游 /models 同步模型列表...", "neutral");
+    const result = await reviewMutation("/api/custom-models/fetch-models", payload, 15000);
+    if (!result.ok) {
+      setCustomProviderTestResult("同步模型失败：" + (result.error || "无法拉取上游模型"), "negative");
+      setCustomModelsStatus("同步上游模型失败。", "negative");
+      return;
+    }
+    const fetched = Array.isArray(result.models) ? result.models : [];
+    const existing = el("custom-provider-models").value.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
+    const seen = new Set();
+    const merged = [];
+    for (const mid of [...fetched, ...existing]) {
+      const low = mid.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        merged.push(mid);
+      }
+    }
+    el("custom-provider-models").value = merged.join(", ");
+    if (result.modelMeta && typeof result.modelMeta === "object") {
+      state.customFetchedModelMeta = { ...state.customFetchedModelMeta, ...result.modelMeta };
+    }
+    setCustomProviderTestResult(result.message || `已同步 ${fetched.length} 个模型，已填入上方模型输入框，点击保存即可生效。`, "positive");
+    setCustomModelsStatus(`已拉取 ${fetched.length} 个上游模型。`, "positive");
+  } catch (error) {
+    const msg = error?.message || "拉取模型参数有误。";
+    setCustomProviderTestResult(msg, "negative");
+    setCustomModelsStatus(msg, "negative");
+  } finally {
+    setCustomModelsBusy("");
+  }
+}
+
+async function syncExistingProviderModels(pid) {
+  if (!state.ready || state.customModelsBusy) return;
+  const current = state.customModelsDoc?.store;
+  const prov = (current?.providers || []).find(p => p.id === pid);
+  if (!prov) return;
+  setCustomModelsBusy("sync-row");
+  setCustomProviderTestResult(`正在同步渠道 ${pid} 的上游模型...`, "neutral");
+  try {
+    const inlineKey = el("custom-provider-id").value.trim() === pid ? el("custom-provider-apikey").value.trim() : "";
+    const reqPayload = { providerId: pid, protocol: prov.protocol, baseUrl: prov.baseUrl };
+    if (prov.tokenEnv) reqPayload.tokenEnv = prov.tokenEnv;
+    if (inlineKey) reqPayload.apiKey = inlineKey;
+    const result = await reviewMutation("/api/custom-models/fetch-models", reqPayload);
+    if (!result.ok) {
+      setCustomProviderTestResult(`渠道 ${pid} 同步失败：` + (result.error || "上游请求失败"), "negative");
+      return;
+    }
+    const fetched = Array.isArray(result.models) ? result.models : [];
+    if (!fetched.length) {
+      setCustomProviderTestResult(`渠道 ${pid} 连接正常，但未返回可用模型。`, "warning");
+      return;
+    }
+    const mergedMeta = { ...(prov.modelMeta || {}), ...(result.modelMeta || {}) };
+    const nextProviders = (current.providers || []).map(item =>
+      item.id === pid ? { ...item, models: fetched, modelMeta: mergedMeta } : item
+    );
+    await saveCustomModelsStore({ ...current, providers: nextProviders }, `已同步渠道 ${pid}：共 ${fetched.length} 个上游模型。`);
+    setCustomProviderTestResult(result.message || `渠道 ${pid} 已更新 ${fetched.length} 个模型。`, "positive");
+  } catch (error) {
+    setCustomProviderTestResult(error?.message || "同步失败。", "negative");
+  } finally {
+    setCustomModelsBusy("");
+  }
+}
+
 async function submitCustomProvider(event) {
   event.preventDefault();
   if (!state.ready || state.customModelsBusy) return;
@@ -2440,23 +2926,34 @@ async function submitCustomProvider(event) {
     const models = el("custom-provider-models").value.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
     const modelMapping = parseModelMappingInput(el("custom-provider-mapping").value);
     if (!id) throw new Error("请填写渠道 ID。");
-    if (!models.length && !Object.keys(modelMapping).length) throw new Error("请至少填写一个模型 ID 或映射条目。");
+    if (!models.length && !Object.keys(modelMapping).length) throw new Error("请至少填写一个模型 ID 或映射条目，或先点击「同步上游模型」。");
+    const existing = (current.providers || []).find(p => p.id.toLowerCase() === id.toLowerCase());
+    const prevMeta = existing?.modelMeta || {};
+    const nextMeta = {};
+    for (const mid of [...models, ...Object.keys(modelMapping)]) {
+      if (state.customFetchedModelMeta[mid]) nextMeta[mid] = state.customFetchedModelMeta[mid];
+      else if (prevMeta[mid]) nextMeta[mid] = prevMeta[mid];
+    }
     const entry = {
       id,
       name,
-      source: "manual",
+      source: existing?.source || "manual",
+      ...(existing?.powertoolsProviderId ? { powertoolsProviderId: existing.powertoolsProviderId } : {}),
+      ...(existing?.hasApiKey !== undefined ? { hasApiKey: existing.hasApiKey } : {}),
       protocol,
       baseUrl,
       tokenEnv,
-      enabled: true,
+      enabled: existing ? existing.enabled !== false : true,
       models,
       modelMapping,
+      modelMeta: nextMeta,
       defaultContextWindow: Number.isInteger(ctxVal) && ctxVal >= 1024 ? ctxVal : 128000,
-      defaultSupportsTools: true,
+      defaultSupportsTools: existing?.defaultSupportsTools ?? true,
     };
     const nextProviders = (current.providers || []).filter(p => p.id.toLowerCase() !== id.toLowerCase());
     nextProviders.push(entry);
-    await saveCustomModelsStore({ ...current, providers: nextProviders }, `已保存自定义渠道 ${name}。`);
+    await saveCustomModelsStore({ ...current, providers: nextProviders }, `已保存自定义渠道 ${name}（未持久化任何临时测试密钥）。`);
+    el("custom-provider-apikey").value = "";
   } catch (error) {
     setCustomModelsStatus(error?.message || "渠道输入格式有误。", "negative");
   }
@@ -2480,11 +2977,43 @@ async function submitCustomSplitPolicy(event) {
 }
 
 function handleCustomProviderAction(event) {
+  const testBtn = event.target.closest?.("[data-custom-provider-test]");
+  const syncBtn = event.target.closest?.("[data-custom-provider-sync]");
+  const editBtn = event.target.closest?.("[data-custom-provider-edit]");
   const toggleBtn = event.target.closest?.("[data-custom-provider-toggle]");
   const delBtn = event.target.closest?.("[data-custom-provider-delete]");
   const current = state.customModelsDoc?.store;
-  if (!current || (!toggleBtn && !delBtn)) return;
-  if (toggleBtn) {
+  if (!current || (!testBtn && !syncBtn && !editBtn && !toggleBtn && !delBtn)) return;
+  if (testBtn) {
+    const pid = testBtn.dataset.customProviderTest;
+    const prov = (current.providers || []).find(p => p.id === pid);
+    if (prov) {
+      const inlineKey = el("custom-provider-id").value.trim() === pid ? el("custom-provider-apikey").value.trim() : "";
+      testCustomProviderConnection({
+        providerId: pid,
+        protocol: prov.protocol,
+        baseUrl: prov.baseUrl,
+        ...(prov.tokenEnv ? { tokenEnv: prov.tokenEnv } : {}),
+        ...(inlineKey ? { apiKey: inlineKey } : {}),
+      });
+    }
+  } else if (syncBtn) {
+    syncExistingProviderModels(syncBtn.dataset.customProviderSync);
+  } else if (editBtn) {
+    const pid = editBtn.dataset.customProviderEdit;
+    const prov = (current.providers || []).find(p => p.id === pid);
+    if (prov) {
+      el("custom-provider-id").value = prov.id || "";
+      el("custom-provider-name").value = prov.name || prov.id || "";
+      el("custom-provider-protocol").value = prov.protocol || "openai";
+      el("custom-provider-baseurl").value = prov.baseUrl || "";
+      el("custom-provider-tokenenv").value = prov.tokenEnv || "";
+      el("custom-provider-context").value = prov.defaultContextWindow || 200000;
+      el("custom-provider-models").value = (prov.models || []).join(", ");
+      el("custom-provider-mapping").value = Object.entries(prov.modelMapping || {}).map(([k, v]) => `${k}=${v}`).join("\n");
+      setCustomProviderTestResult(`已将渠道 ${pid} 填入表单，可修改、测试连接或同步模型后保存。`, "neutral");
+    }
+  } else if (toggleBtn) {
     const pid = toggleBtn.dataset.customProviderToggle;
     const providers = (current.providers || []).map(p => p.id === pid ? { ...p, enabled: p.enabled === false } : p);
     saveCustomModelsStore({ ...current, providers }, `已切换渠道 ${pid} 状态。`);
@@ -2503,7 +3032,219 @@ async function start() {
   loadUpstreamComponents();
   loadReviewSettings();
   if (requestedViewFromLocation() === "custom-models") loadCustomModels();
+  if (requestedViewFromLocation() === "projects") loadAgentPaths();
   loadMuseBrowser();
+}
+
+const agentPathSourceLabels = {
+  configured: "已指定",
+  "follow-install-dir": "随安装目录",
+  "agent-software": "所在 Agent 软件目录",
+  "follow-runtime": "跟随当前 Agent 软件目录",
+  "default-root": "默认软件根目录",
+};
+
+function setAgentPathsStatus(message, tone = "neutral") {
+  const box = el("agent-paths-status");
+  box.textContent = message || "";
+  box.dataset.tone = tone;
+  box.hidden = !message;
+}
+
+function setAgentPathsBusy(kind) {
+  state.agentPathsBusy = kind || "";
+  const disabled = Boolean(kind);
+  el("agent-paths-save-defaults").disabled = disabled;
+  el("agent-path-save").disabled = disabled;
+  el("agent-diag-run").disabled = disabled;
+}
+
+function renderAgentPathDiagnostics(result) {
+  const box = el("agent-diag-result");
+  if (!result || typeof result !== "object") {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+  const cCheck = result.cDriveCheck || {};
+  const tone = result.overrideToSystemDrive
+    ? "warning"
+    : ((result.isSystemDrive && !cCheck.mustUseSystemDrive) ? "warning" : (result.hasNonAscii || result.hasShellSpecials ? "neutral" : "positive"));
+  const head = node("div", undefined, "review-model-identity");
+  head.append(node("strong", `最终生效路径：${result.effectiveTarget || dash}`, "identifier"));
+  const badgeText = result.overrideToSystemDrive
+    ? "强依赖系统盘（已忽略其他盘，强制装 C 盘）"
+    : (cCheck.mustUseSystemDrive ? "允许系统盘（系统强依赖）" : "非强依赖系统盘（有指定用指定，未设随 Agent 软件目录）");
+  const badge = node("span", badgeText, "review-model-state");
+  badge.dataset.tone = result.overrideToSystemDrive ? "warning" : (cCheck.mustUseSystemDrive ? "neutral" : (result.isSystemDrive ? "warning" : "positive"));
+  head.append(badge);
+
+  const summary = node("p", `${cCheck.reason || ""} ${result.summary || ""}`.trim(), "review-model-reason");
+  summary.dataset.tone = tone;
+  const children = [head, summary];
+  if (Array.isArray(result.strategies) && result.strategies.length) {
+    const list = node("ul", undefined, "agent-diag-list");
+    for (const st of result.strategies) {
+      const li = node("li");
+      li.append(node("strong", st.title || ""));
+      if (st.detail) li.append(node("span", "：" + st.detail));
+      if (st.command) li.append(node("code", st.command, "agent-diag-cmd"));
+      list.append(li);
+    }
+    children.push(list);
+  }
+  box.replaceChildren(...children);
+  box.hidden = false;
+}
+
+function renderAgentPathsDoc(doc, { statusMessage = "", statusTone = "neutral" } = {}) {
+  if (!doc || typeof doc !== "object") return;
+  state.agentPathsDoc = doc;
+  state.agentPathsLoaded = true;
+  const store = doc.store || {};
+  el("agent-default-install-root").value = store.defaultInstallRoot || "";
+  el("agent-prefer-install-dir").checked = store.preferInstallDirForData !== false;
+
+  const list = Array.isArray(doc.resolved) ? doc.resolved : [];
+  const rows = list.map(entry => {
+    const item = node("li", undefined, "review-model-item");
+    const head = node("div", undefined, "review-model-identity");
+    head.append(node("strong", `${entry.name || entry.id} (${entry.id})`, "identifier"));
+    const dataSrcText = agentPathSourceLabels[entry.dataSource] || entry.dataSource || "未知";
+    const compat = entry.dataCompat || {};
+    const badge = node("span", `数据：${dataSrcText}${compat.hasNonAscii || compat.hasShellSpecials ? " · 含中文/符号" : ""}`, "review-model-state");
+    badge.dataset.tone = compat.isSystemDrive && !compat.cDriveCheck?.mustUseSystemDrive ? "warning" : "positive";
+    head.append(badge);
+    item.append(head);
+    const installText = entry.effectiveInstallDir || "当前所在 Agent 软件目录";
+    const dataText = entry.effectiveDataDir || "当前所在 Agent 软件目录";
+    item.append(node("p", `安装目录：${installText}（${agentPathSourceLabels[entry.installSource] || entry.installSource || "—"}）`, "review-model-reason"));
+    item.append(node("p", `数据目录：${dataText}`, "review-model-reason"));
+    if (compat.summary) item.append(node("p", compat.summary, "review-model-reason"));
+    const actions = node("div", undefined, "muse-actions");
+    const editBtn = node("button", "编辑目录");
+    editBtn.type = "button";
+    editBtn.dataset.agentPathEdit = entry.id;
+    const diagBtn = node("button", "检查中文/C 盘兼容");
+    diagBtn.type = "button";
+    diagBtn.dataset.agentPathDiag = entry.id;
+    actions.append(editBtn, diagBtn);
+    item.append(actions);
+    return item;
+  });
+  showCollection("agent-paths-list", "agent-paths-empty", rows, "暂未检测到 Agent 目录配置。");
+  if (statusMessage) setAgentPathsStatus(statusMessage, statusTone);
+  else if (doc.error) setAgentPathsStatus(doc.error, "warning");
+}
+
+async function loadAgentPaths() {
+  if (!state.ready || state.agentPathsBusy) return;
+  try {
+    const response = await fetch("/api/agent-paths", { cache: "no-store", signal: AbortSignal.timeout(5000) });
+    const payload = await responsePayload(response);
+    if (!response.ok) throw new Error(responseMessage(payload, "读取 Agent 目录配置失败。"));
+    renderAgentPathsDoc(payload);
+  } catch (error) {
+    setAgentPathsStatus(error?.message || "读取 Agent 目录配置失败。", "negative");
+  }
+}
+
+async function saveAgentPathsPayload(nextStore, successMessage) {
+  setAgentPathsBusy("save");
+  setAgentPathsStatus("正在保存 Agent 目录配置...", "neutral");
+  try {
+    const payload = await reviewMutation("/api/agent-paths", nextStore);
+    renderAgentPathsDoc(payload, { statusMessage: successMessage, statusTone: "positive" });
+  } catch (error) {
+    setAgentPathsStatus(error?.message || "保存 Agent 目录配置失败。", "negative");
+  } finally {
+    setAgentPathsBusy("");
+  }
+}
+
+async function submitAgentDefaults(event) {
+  event.preventDefault();
+  if (!state.ready || state.agentPathsBusy) return;
+  const current = state.agentPathsDoc?.store || { schemaVersion: 1, agents: [] };
+  const defaultInstallRoot = el("agent-default-install-root").value.trim() || null;
+  const preferInstallDirForData = el("agent-prefer-install-dir").checked === true;
+  await saveAgentPathsPayload({
+    ...current,
+    defaultInstallRoot,
+    preferInstallDirForData,
+  }, "已保存默认安装根与随目录存储策略。");
+}
+
+async function submitAgentPathEntry(event) {
+  event.preventDefault();
+  if (!state.ready || state.agentPathsBusy) return;
+  const current = state.agentPathsDoc?.store || { schemaVersion: 1, agents: [] };
+  const id = el("agent-path-id").value.trim();
+  const name = el("agent-path-name").value.trim() || null;
+  const installDir = el("agent-path-install").value.trim() || null;
+  const dataDir = el("agent-path-data").value.trim() || null;
+  if (!id) {
+    setAgentPathsStatus("请先填写 Agent ID。", "negative");
+    return;
+  }
+  const existing = (current.agents || []).find(item => item.id.toLowerCase() === id.toLowerCase());
+  const nextEntry = {
+    id,
+    name: name || existing?.name || id,
+    installDir,
+    dataDir,
+    notes: existing?.notes || null,
+  };
+  const nextAgents = (current.agents || []).filter(item => item.id.toLowerCase() !== id.toLowerCase());
+  nextAgents.push(nextEntry);
+  await saveAgentPathsPayload({ ...current, agents: nextAgents }, `已保存 ${id} 目录配置。`);
+}
+
+async function runAgentPathDiagnose(event, overridePayload = null) {
+  if (event) event.preventDefault();
+  if (!state.ready || state.agentPathsBusy) return;
+  setAgentPathsBusy("diag");
+  try {
+    const payload = overridePayload || {
+      componentName: el("agent-diag-component").value.trim(),
+      targetPath: el("agent-diag-path").value.trim() || null,
+      systemOnly: el("agent-diag-system-only").checked === true,
+    };
+    const result = await reviewMutation("/api/agent-paths/diagnose", payload);
+    renderAgentPathDiagnostics(result);
+    setAgentPathsStatus("安装前环境与路径兼容判断完成。", "positive");
+  } catch (error) {
+    setAgentPathsStatus(error?.message || "路径兼容检查失败。", "negative");
+  } finally {
+    setAgentPathsBusy("");
+  }
+}
+
+function handleAgentPathAction(event) {
+  const editBtn = event.target.closest?.("[data-agent-path-edit]");
+  const diagBtn = event.target.closest?.("[data-agent-path-diag]");
+  const list = state.agentPathsDoc?.resolved || [];
+  if (!list.length || (!editBtn && !diagBtn)) return;
+  const aid = editBtn ? editBtn.dataset.agentPathEdit : diagBtn.dataset.agentPathDiag;
+  const entry = list.find(item => item.id === aid);
+  if (!entry) return;
+  if (editBtn) {
+    el("agent-path-id").value = entry.id || "";
+    el("agent-path-name").value = entry.name || entry.id || "";
+    el("agent-path-install").value = entry.installDir || entry.effectiveInstallDir || "";
+    el("agent-path-data").value = entry.dataDir || "";
+    setAgentPathsStatus(`已将 ${entry.id} 目录填入表单，修改后保存即可。`, "neutral");
+  } else if (diagBtn) {
+    el("agent-diag-component").value = entry.id || "";
+    el("agent-diag-path").value = entry.effectiveDataDir || "";
+    el("agent-diag-system-only").checked = false;
+    runAgentPathDiagnose(null, {
+      agentId: entry.id,
+      componentName: entry.id,
+      targetPath: entry.effectiveDataDir,
+      systemOnly: false,
+    });
+  }
 }
 
 window.addEventListener("hashchange", updateView);
@@ -2565,9 +3306,15 @@ el("muse-browser-refresh").addEventListener("click", () => loadMuseBrowser({ pre
 el("muse-browser-wake").addEventListener("click", wakeMuseBrowser);
 el("custom-sync-powertools").addEventListener("click", syncPowertoolsProviders);
 el("custom-route-preview").addEventListener("click", previewCustomSplitRoute);
+el("custom-provider-test").addEventListener("click", () => testCustomProviderConnection());
+el("custom-provider-fetch").addEventListener("click", fetchCustomProviderUpstreamModels);
 el("custom-provider-form").addEventListener("submit", submitCustomProvider);
 el("custom-split-form").addEventListener("submit", submitCustomSplitPolicy);
 el("custom-provider-list").addEventListener("click", handleCustomProviderAction);
+el("agent-paths-defaults-form").addEventListener("submit", submitAgentDefaults);
+el("agent-paths-form").addEventListener("submit", submitAgentPathEntry);
+el("agent-path-diagnose-form").addEventListener("submit", runAgentPathDiagnose);
+el("agent-paths-list").addEventListener("click", handleAgentPathAction);
 el("reload-upstream-components").addEventListener("click", () => loadUpstreamComponents({ showLoading: true, reportError: true }));
 el("upstream-components").addEventListener("click", event => {
   const button = event.target.closest("[data-component-action]");

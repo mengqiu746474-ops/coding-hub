@@ -11,6 +11,11 @@ from codex_metadata import normalize_path
 
 ACTIVE = {"active", "working", "running"}
 HARNESS_NAMES = {"codex": "Codex", "antigravity": "Antigravity", "claude-code": "Claude Code", "workbuddy": "WorkBuddy"}
+TELEMETRY_KEYS = (
+    "phase", "phaseDetail", "backend", "target", "step", "maxSteps",
+    "startedAt", "updatedAt", "elapsedSeconds", "silentSeconds",
+    "stallSuspected", "toolCount", "retryCount", "recentActivity",
+)
 
 
 def _is_team_task(project: dict[str, Any], chat: dict[str, Any]) -> bool:
@@ -184,6 +189,15 @@ def merge_host_state(data: dict[str, Any], feeds: list[dict[str, Any]]) -> dict[
             if thread.get("model"):
                 record["model"] = thread["model"]
                 record["modelSource"] = thread.get("modelSource") or "persistent-metadata"
+            for key in TELEMETRY_KEYS:
+                if key in thread and thread[key] is not None:
+                    record[key] = thread[key]
+                elif not fresh and key in ("stallSuspected", "silentSeconds"):
+                    record.pop(key, None)
+            if not fresh:
+                record["stallSuspected"] = False if "stallSuspected" in thread else record.get("stallSuspected")
+                if record.get("stallSuspected") is None:
+                    record.pop("stallSuspected", None)
             return True
 
         def retire_child_role(thread_id):
@@ -290,7 +304,7 @@ def merge_host_state(data: dict[str, Any], feeds: list[dict[str, Any]]) -> dict[
                 turns[:] = [t for t in turns if t not in matching or t in preserved]
                 if preserved:
                     latest = max(preserved, key=lambda t: t.get("heartbeatAt", ""))
-                    for key in ("status", "heartbeatAt", "expiresAt", "model", "actualModel", "requestedModel"):
+                    for key in ("status", "heartbeatAt", "expiresAt", "model", "actualModel", "requestedModel", *TELEMETRY_KEYS):
                         if key in latest:
                             chat[key] = latest[key]
                     chat["stateSource"] = latest.get("stateSource", "runtime-lease")

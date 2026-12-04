@@ -158,21 +158,78 @@ def save(root, payload):
     return settings
 
 
-def _model_row(model_id, eligible):
+def _model_row(model_id, eligible, *, model=None):
     row = {"id": model_id, "eligible": eligible}
+    if model is not None:
+        channel = getattr(model, "channel", None)
+        pool = getattr(model, "pool", None)
+        if channel == "host-native":
+            import custom_models  # type: ignore
+            import host_models  # type: ignore
+
+            inferred_host = getattr(model, "host", None)
+            if not inferred_host:
+                for candidate_host in host_models.SUPPORTED_HOSTS:
+                    if model_id.startswith(f"host-native/{candidate_host}/"):
+                        inferred_host = candidate_host
+                        break
+            inferred_host = inferred_host or "antigravity"
+            meta = next((item for item in custom_models.HOST_NATIVE_MODELS if item["id"] == model_id), None)
+            row["channel"] = "host-native"
+            row["pool"] = "local"
+            row["host"] = inferred_host
+            row["hostName"] = getattr(model, "host_name", None) or host_models.HOST_LABELS.get(inferred_host, inferred_host)
+            if meta:
+                row["displayName"] = meta["displayName"]
+            elif getattr(model, "specialty", None):
+                row["displayName"] = model.specialty
+            if getattr(model, "model_source", None):
+                row["modelSource"] = model.model_source
+        elif pool == "custom":
+            row["pool"] = "custom"
+            if channel:
+                row["channel"] = channel
     if not eligible:
         row["reason"] = "不满足审查角色的上下文、文本或工具能力条件。"
     return row
 
 
 def _catalog_rows(router, models):
+    import host_models  # type: ignore
+
     roles = router.load_policy(POLICY)["roles"]
     role = next(role for role in roles if role["id"] == "coding_reviewer")
-    return [
-        _model_row(name, router.role_acceptance(role, models[name], None)[0])
-        for name in sorted(models, key=str.casefold)
-        if safe_model_id(name)
-    ]
+    native_order = {
+        "host-native/gemini-4-hydrogen": 0,
+        "host-native/gemini-4-neon": 1,
+        "host-native/gemini-4-carbon": 2,
+        "host-native/orchestrator": 3,
+        "host-native/claude-opus-5.5": 4,
+        "host-native/claude-sonnet-5.5": 5,
+        "host-native/pro": 6,
+        "host-native/flash": 7,
+        "host-native/flash_lite": 8,
+    }
+
+    def sort_key(n: str):
+        model = models[n]
+        ch = getattr(model, "channel", None)
+        host_rank = host_models.HOST_ORDER.get(getattr(model, "host", None) or "antigravity", 99) if ch == "host-native" else 99
+        return (
+            0 if ch == "host-native" else 1,
+            host_rank,
+            native_order.get(n, 99),
+            n.casefold(),
+        )
+
+    ordered_names = sorted(models, key=sort_key)
+    rows = []
+    for name in ordered_names:
+        if not safe_model_id(name):
+            continue
+        model = models[name]
+        rows.append(_model_row(name, router.role_acceptance(role, model, None)[0], model=model))
+    return rows
 
 
 def _model_family_key(name):
@@ -229,6 +286,8 @@ def preselect_council(
         if getattr(model, "is_image_generation_model", False):
             continue
         if getattr(model, "execution_transport", "http-api") == "host-subagent":
+            row = _council_row(model, eligible=False, reason="宿主原生模型由 Antigravity 子代理调度，不经 HTTP 议会脚本调用。")
+            candidates.append(row)
             continue
         p_key = router.model_provider_key(model, default_provider)
         p_health = router.get_provider_health(health, p_key) or {}
@@ -321,9 +380,58 @@ def preselect_council(
     }
 
 
-def _council_models_map(root, router):
-    local = router.load_catalog(router.find_default_catalog())
-    return _merge_custom_into_models(root, router, router.merge_model_metadata(local, None))
+def _has_custom_store(root):
+    import custom_models  # type: ignore
+
+    return (root / custom_models.STORE_FILE).is_file()
+
+
+def _should_include_host_native(root, store, *, has_live_gateway=False):
+    split_cfg = store.get("splitPolicy") if isinstance(store, dict) else {}
+    include_cfg = bool((split_cfg or {}).get("includeHostNative", True))
+    if not include_cfg:
+        return False
+    # Preserve minimal live-gateway-only output when no custom-models.json exists yet and a live gateway is active.
+    if has_live_gateway and not _has_custom_store(root):
+        return False
+    return True
+
+
+def _council_models_map(root, router, *, has_live_gateway=None):
+    import custom_models  # type: ignore
+
+    store, _ = custom_models.read_store(root)
+    if has_live_gateway is None:
+        try:
+            router.load_api_settings(router.find_default_config())
+            has_live_gateway = True
+        except router.RouterError:
+            has_live_gateway = False
+    include_native = _should_include_host_native(root, store, has_live_gateway=has_live_gateway)
+    try:
+        cached = _read(root / CATALOG_FILE, 1024 * 1024)
+        stub = (
+            {
+                row["id"]: router.ModelInfo(
+                    name=row["id"], context_window=200000 if row.get("eligible") else None,
+                    max_context_window=None, auto_compact_token_limit=None, max_output_tokens=None,
+                    input_modalities=("text",) if row.get("eligible") else None,
+                    output_modalities=None, tool_mode=None,
+                    supports_tools=True if row.get("eligible") else None,
+                    reasoning_levels=(), visibility="list", specialty="",
+                    metadata_known=bool(row.get("eligible")), source="cached",
+                )
+                for row in (cached.get("models") or [])
+                if isinstance(row, dict) and safe_model_id(row.get("id"))
+                and row.get("channel") != "host-native"
+                and row.get("pool") != "custom"
+            }
+            if has_live_gateway
+            else {}
+        )
+        return _merge_custom_into_models(root, router, stub, include_host_native=include_native)
+    except (FileNotFoundError, *READ_ERRORS):
+        return _merge_custom_into_models(root, router, {}, include_host_native=include_native)
 
 
 def _cached_catalog(root, router):
@@ -338,37 +446,88 @@ def _cached_catalog(root, router):
         if (not isinstance(row, dict) or not safe_model_id(row.get("id"))
                 or type(row.get("eligible")) is not bool):
             raise ValueError("模型缓存条目无效")
-        rows.append(_model_row(row["id"], row["eligible"]))
+        item = _model_row(row["id"], row["eligible"])
+        for extra_key in ("displayName", "pool", "channel", "reason", "host", "hostName", "modelSource"):
+            if isinstance(row.get(extra_key), str) and row.get(extra_key):
+                item[extra_key] = row[extra_key]
+        rows.append(item)
     return rows, {"source": "cached", "updatedAt": router.iso_utc(updated)}
 
 
-def _merge_custom_into_models(root, router, models):
+def _merge_custom_into_models(root, router, models, *, include_host_native=False):
     import custom_models  # type: ignore
 
     store, _ = custom_models.read_store(root)
-    if not (store.get("providers") or store.get("customModels")):
+    if not include_host_native and not (store.get("providers") or store.get("customModels")):
         return models
-    merged, _, _ = router.merge_custom_and_native_models(models, store, include_host_native=False)
+    merged, _, _ = router.merge_custom_and_native_models(
+        models, store, include_host_native=include_host_native, state_dir=root
+    )
     return merged
 
 
 def _local_or_cached_catalog(root):
+    import custom_models  # type: ignore
+
     router = load_router()
+    store, _ = custom_models.read_store(root)
+    try:
+        router.load_api_settings(router.find_default_config())
+        has_gw = True
+    except router.RouterError:
+        has_gw = False
+    include_native = _should_include_host_native(root, store, has_live_gateway=has_gw)
     cache_error = None
     try:
         rows, catalog = _cached_catalog(root, router)
-        return rows, catalog
+        # Discard stale host-native and custom entries from cache and re-derive them live from current store/host.
+        live_gw_rows = (
+            [
+                row for row in rows
+                if row.get("channel") != "host-native" and row.get("pool") != "custom"
+            ]
+            if has_gw
+            else []
+        )
+        stub = (
+            {
+                row["id"]: router.ModelInfo(
+                    name=row["id"], context_window=None, max_context_window=None,
+                    auto_compact_token_limit=None, max_output_tokens=None,
+                    input_modalities=None, output_modalities=None, tool_mode=None,
+                    supports_tools=None, reasoning_levels=(), visibility="list",
+                    specialty="", metadata_known=False, source="cached",
+                )
+                for row in live_gw_rows
+            }
+            if has_gw
+            else {}
+        )
+        merged = _merge_custom_into_models(root, router, stub, include_host_native=include_native)
+        fresh_rows = _catalog_rows(router, {k: v for k, v in merged.items() if k not in stub})
+        row_by_id = {r["id"].casefold(): r for r in fresh_rows}
+        combined: list[dict[str, Any]] = [r for r in fresh_rows if r.get("channel") == "host-native"]
+        non_native = [
+            row_by_id[name.casefold()] if name.casefold() in row_by_id else row
+            for row in live_gw_rows
+            for name in (row["id"],)
+        ]
+        non_native.extend(
+            r for r in fresh_rows
+            if r.get("channel") != "host-native" and r["id"].casefold() not in {x["id"].casefold() for x in non_native}
+        )
+        non_native.sort(key=lambda r: r["id"].casefold())
+        combined.extend(non_native)
+        return combined, catalog
     except FileNotFoundError:
         pass
     except READ_ERRORS:
         cache_error = CATALOG_ERROR
-    try:
-        models = router.load_catalog(router.find_default_catalog())
-        merged = _merge_custom_into_models(root, router, router.merge_model_metadata(models, None))
-        rows = _catalog_rows(router, merged)
-    except (router.RouterError, StopIteration, *READ_ERRORS):
-        return [], {"source": "unavailable", "error": "本地审查模型目录无效或不可读。"}
-    catalog = {"source": "local"}
+
+    merged = _merge_custom_into_models(root, router, {}, include_host_native=include_native)
+    rows = _catalog_rows(router, merged)
+    source = "custom" if (store.get("providers") or store.get("customModels")) else ("host-native" if rows else "unavailable")
+    catalog = {"source": source}
     if cache_error:
         catalog["error"] = cache_error
     return rows, catalog
@@ -433,27 +592,43 @@ def document(root, *, settings=None, models=None, catalog=None, _models_map=None
 
 
 def refresh(root, *, timeout=8):
+    import custom_models  # type: ignore
+
     router = load_router()
+    store, _ = custom_models.read_store(root)
     try:
-        settings = router.load_api_settings(router.find_default_config())
-        live = router.fetch_live_models(settings, timeout)
-        local = router.load_catalog(router.find_default_catalog())
-        models = router.merge_model_metadata(local, live)
-        # Only the ID and computed capability go into the public cache. Protect
-        # against a misconfigured provider echoing a credential as an ID.
-        sensitive = {settings.token, *settings.headers.values()}
-        for value in settings.headers.values():
-            scheme, _, credential = value.partition(" ")
-            if scheme.casefold() in {"bearer", "basic", "token", "apikey"}:
-                sensitive.add(credential.strip())
-        models = {name: model for name, model in models.items()
-                  if not any(value and (value == name or len(value) >= 8 and value in name)
-                             for value in sensitive)}
-        models = _merge_custom_into_models(root, router, models)
+        try:
+            settings = router.load_api_settings(router.find_default_config())
+        except router.RouterError:
+            settings = None
+        if settings is not None:
+            live = router.fetch_live_models(settings, timeout)
+            try:
+                local = router.load_catalog(router.find_default_catalog())
+            except (router.RouterError, StopIteration, *READ_ERRORS):
+                local = {}
+            models = router.merge_model_metadata(local, live)
+            # Only the ID and computed capability go into the public cache. Protect
+            # against a misconfigured provider echoing a credential as an ID.
+            sensitive = {settings.token, *settings.headers.values()}
+            for value in settings.headers.values():
+                scheme, _, credential = value.partition(" ")
+                if scheme.casefold() in {"bearer", "basic", "token", "apikey"}:
+                    sensitive.add(credential.strip())
+            models = {name: model for name, model in models.items()
+                      if not any(value and (value == name or len(value) >= 8 and value in name)
+                                 for value in sensitive)}
+        else:
+            models = {}
+        include_native = _should_include_host_native(root, store, has_live_gateway=(settings is not None))
+        models = _merge_custom_into_models(root, router, models, include_host_native=include_native)
+        if not models and settings is None:
+            raise router.RouterError("找不到实时、自定义或宿主原生模型目录")
         rows = _catalog_rows(router, models)
         updated = router.iso_utc()
         _write(root / CATALOG_FILE, {"updatedAt": updated, "models": rows})
-        return document(root, models=rows, catalog={"source": "live", "updatedAt": updated}, _models_map=models)
+        source = "live" if settings is not None else ("custom" if (store.get("providers") or store.get("customModels")) else "host-native")
+        return document(root, models=rows, catalog={"source": source, "updatedAt": updated}, _models_map=models)
     except router.ApiRequestError as exc:
         if exc.status is not None:
             reason = f"HTTP {exc.status}"

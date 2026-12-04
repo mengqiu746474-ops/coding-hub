@@ -525,5 +525,35 @@ class HostStateTest(unittest.TestCase):
         self.assertEqual(self.host_state.read_snapshots(self.state_dir, now=self.now), [])
 
 
+    def test_optional_telemetry_round_trip_and_stale_clears_stall_warning(self):
+        payload = self.payload("antigravity")
+        payload["threads"][0].update({
+            "phase": "thinking",
+            "step": 3,
+            "maxSteps": 8,
+            "elapsedSeconds": 120,
+            "silentSeconds": 95,
+            "stallSuspected": True,
+            "toolCount": 4,
+            "retryCount": 1,
+            "recentActivity": [{"label": "run_command", "status": "completed", "durationMs": 320}],
+        })
+        record = self.host_state.write_snapshot(self.state_dir, payload, now=self.now)
+        self.assertTrue(record["threads"][0]["stallSuspected"])
+        self.assertEqual(record["threads"][0]["step"], 3)
+        self.assertEqual(record["threads"][0]["recentActivity"][0]["durationMs"], 320)
+
+        expired = self.host_state.read_snapshots(
+            self.state_dir, now=self.now + timedelta(seconds=60)
+        )
+        self.assertEqual(expired[0]["status"], "stale")
+        self.assertFalse(expired[0]["threads"][0]["stallSuspected"])
+
+        bad = self.payload("antigravity")
+        bad["threads"][0].update({"step": 9, "maxSteps": 4})
+        with self.assertRaisesRegex(ValueError, "maxSteps"):
+            self.host_state.write_snapshot(self.state_dir, bad, now=self.now)
+
+
 if __name__ == "__main__":
     unittest.main()

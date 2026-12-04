@@ -33,6 +33,63 @@ MAX_WORKER_THREADS = 64
 DEFAULT_MAX_FAILURES = 5
 ACTIVE_WORKER_STATUSES = frozenset({"running", "working", "active", "waiting"})
 SKIP_INTERNAL_PREFIXES = ("agy-powertools/", "swarm/")
+STALL_SILENT_SECONDS = 90
+_PHASE_MAP = {
+    "waiting": "waiting",
+    "waiting-model": "waiting",
+    "thinking": "thinking",
+    "streaming": "streaming",
+    "tool": "tool",
+    "retrying": "retrying",
+    "subagent": "subagent",
+    "background": "background",
+    "completed": "completed",
+    "succeeded": "completed",
+    "failed": "failed",
+    "error": "failed",
+    "stopped": "failed",
+    "cancelled": "failed",
+}
+_ACTIVITY_STATUSES = frozenset({"running", "completed", "failed", "waiting", "unknown"})
+
+
+def _iso_utc(ts: float | None) -> str | None:
+    if ts is None or not math.isfinite(ts) or ts <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _nonneg_int(value: Any, *, maximum: int = 10_000_000) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(float(value)):
+        return None
+    ival = int(value)
+    return ival if 0 <= ival <= maximum else None
+
+
+def _sanitize_activity(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw[-12:]:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("label") or item.get("toolName") or item.get("name")
+        if not isinstance(label, str) or not label.strip() or not label.isprintable():
+            continue
+        status = str(item.get("status") or "unknown").strip().lower()
+        if status not in _ACTIVITY_STATUSES:
+            status = "unknown"
+        cleaned: dict[str, Any] = {"label": label.strip()[:120], "status": status}
+        dur = _nonneg_int(item.get("durationMs"), maximum=86_400_000)
+        if dur is not None:
+            cleaned["durationMs"] = dur
+        out.append(cleaned)
+    return out
 
 
 def _find_hub_scripts_dir() -> Path | None:
@@ -232,10 +289,13 @@ def read_worker_threads(config_dir: Path, projects: list[dict[str, str]], now: f
         if not isinstance(raw_obj, dict):
             continue
         record = raw_obj.get("record") if isinstance(raw_obj.get("record"), dict) else raw_obj
-        # Copy only the metadata allowlist; summary/error/prompt/messages are never used.
+        # Copy only the metadata allowlist; summary/error/prompt/messages/usage are never used.
         fields = {key: record.get(key) for key in (
             "sessionId", "parentConversationId", "role", "model", "target", "cwd",
-            "status", "phase", "startedAt", "updatedAt", "finishedAt",
+            "status", "phase", "phaseDetail", "step", "maxSteps", "backend",
+            "startedAt", "updatedAt", "finishedAt", "durationMs", "elapsedMs",
+            "silentMs", "silentSinceMs", "retryCount", "toolCount", "toolName",
+            "recentActivity",
         )}
         if fields["updatedAt"] is None and "updatedAt" in raw_obj:
             fields["updatedAt"] = raw_obj.get("updatedAt")
@@ -246,9 +306,10 @@ def read_worker_threads(config_dir: Path, projects: list[dict[str, str]], now: f
         if not sid or not pid or sid[:256] == pid[:256]:
             continue
         status = text("status")
+        raw_phase = text("phase").lower()
         if status in {"failed", "error", "stopped", "cancelled"}:
             status = "failed"
-        elif status in {"completed", "succeeded"} or text("phase") == "completed":
+        elif status in {"completed", "succeeded"} or raw_phase == "completed":
             status = "completed"
         elif status not in ACTIVE_WORKER_STATUSES:
             status = "unknown"
@@ -263,14 +324,74 @@ def read_worker_threads(config_dir: Path, projects: list[dict[str, str]], now: f
         if ts > now + 30.0 or now - ts > (3600.0 if active else WORKER_RECENT_SECONDS):
             continue
         role, model = text("role"), text("model") or text("target")
-        workers.append((active, ts, {
+        thread_doc: dict[str, Any] = {
             "id": sid[:256], "parentThreadId": pid[:256],
             "projectId": _match_project_id(text("cwd"), by_norm),
             "title": (role or sid)[:1024], "agentName": sid[:256],
             "role": (role or "Powertools 子代理")[:256],
             "model": model[:256] or None,
             "modelSource": "powertools-worker" if model else None, "status": status,
-        }))
+        }
+        phase = _PHASE_MAP.get(raw_phase) or ("waiting" if status == "waiting" else ("running" if active else None))
+        if phase:
+            thread_doc["phase"] = phase[:64]
+        phase_detail = text("phaseDetail") or text("toolName")
+        if phase_detail:
+            thread_doc["phaseDetail"] = phase_detail[:128]
+        backend = text("backend")
+        if backend:
+            thread_doc["backend"] = backend[:64]
+        target = text("target")
+        if target and "@" not in target and "sk-" not in target.lower():
+            thread_doc["target"] = target[:256]
+        step = _nonneg_int(fields["step"], maximum=10000)
+        max_steps = _nonneg_int(fields["maxSteps"], maximum=10000)
+        if step and step >= 1:
+            thread_doc["step"] = step
+        if max_steps and max_steps >= 1:
+            thread_doc["maxSteps"] = max(max_steps, step or 0)
+        started_iso = _iso_utc(started)
+        updated_iso = _iso_utc(updated)
+        if started_iso:
+            thread_doc["startedAt"] = started_iso
+        if updated_iso:
+            thread_doc["updatedAt"] = updated_iso
+        elapsed_ms = _nonneg_int(fields["elapsedMs"], maximum=604_800_000)
+        if elapsed_ms is None:
+            elapsed_ms = _nonneg_int(fields["durationMs"], maximum=604_800_000)
+        elapsed_sec: int | None = None
+        if active and started is not None:
+            elapsed_sec = max(0, int(round(now - started)))
+        elif elapsed_ms is not None:
+            elapsed_sec = int(round(elapsed_ms / 1000.0))
+        elif started is not None and finished is not None and finished >= started:
+            elapsed_sec = max(0, int(round(finished - started)))
+        if elapsed_sec is not None:
+            thread_doc["elapsedSeconds"] = min(elapsed_sec, 604800)
+        if active:
+            silent_since = _epoch_seconds(fields["silentSinceMs"])
+            silent_ms = _nonneg_int(fields["silentMs"], maximum=604_800_000)
+            if silent_since is not None:
+                silent_sec = max(0, int(round(now - silent_since)))
+            elif silent_ms is not None:
+                silent_sec = int(round(silent_ms / 1000.0))
+            elif updated is not None:
+                silent_sec = max(0, int(round(now - updated)))
+            else:
+                silent_sec = max(0, int(round(now - ts)))
+            silent_sec = min(silent_sec, 604800)
+            thread_doc["silentSeconds"] = silent_sec
+            thread_doc["stallSuspected"] = (phase != "retrying") and silent_sec >= STALL_SILENT_SECONDS
+        retry_count = _nonneg_int(fields["retryCount"], maximum=1000)
+        if retry_count is not None:
+            thread_doc["retryCount"] = retry_count
+        tool_count = _nonneg_int(fields["toolCount"], maximum=100000)
+        if tool_count is not None:
+            thread_doc["toolCount"] = tool_count
+        recent_activity = _sanitize_activity(fields["recentActivity"])
+        if recent_activity:
+            thread_doc["recentActivity"] = recent_activity
+        workers.append((active, ts, thread_doc))
     result, seen = [], set()
     for _, _, thread in sorted(workers, key=lambda item: (item[0], item[1]), reverse=True):
         if thread["id"] not in seen:
@@ -320,14 +441,27 @@ def read_hook_threads(
                 if r["observed_at"] <= now - EVENT_LEASE_SECONDS:
                     status = "working" if r["conversation_id"] in active_parent_ids else "idle"
                 model = r["model"]
-                threads.append({
-                    "id": str(r["conversation_id"])[:256],
+                cid = str(r["conversation_id"])[:256]
+                obs_iso = _iso_utc(r["observed_at"])
+                hook_doc: dict[str, Any] = {
+                    "id": cid,
                     "projectId": proj_id,
                     "title": f"Antigravity {str(r['conversation_id'])[:8]}",
                     "status": status,
                     "model": str(model)[:256] if model else None,
                     "modelSource": "hook-event" if model else None,
-                })
+                }
+                if obs_iso:
+                    hook_doc["updatedAt"] = obs_iso
+                if status == "working":
+                    if cid in active_parent_ids:
+                        hook_doc["phase"] = "subagent"
+                    else:
+                        hook_doc["phase"] = "thinking"
+                        silent_sec = max(0, min(604800, int(round(now - float(r["observed_at"])))))
+                        hook_doc["silentSeconds"] = silent_sec
+                        hook_doc["stallSuspected"] = silent_sec >= STALL_SILENT_SECONDS
+                threads.append(hook_doc)
     except sqlite3.Error:
         pass
     return threads

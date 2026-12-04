@@ -163,6 +163,9 @@ class ModelInfo:
     protocol: str = "openai-responses"
     preferred_roles: tuple[str, ...] = ()
     host_subagent_model: str | None = None
+    host: str | None = None
+    host_name: str | None = None
+    model_source: str | None = None
 
     @property
     def is_image_generation_model(self) -> bool:
@@ -925,6 +928,7 @@ def preference_score(
     role: dict[str, Any],
     model: ModelInfo,
     health: dict[str, Any] | None,
+    quota_eval: dict[str, Any] | None = None,
 ) -> int:
     score = 0
     for pattern in role.get("preferencePatterns", []):
@@ -943,6 +947,8 @@ def preference_score(
         score -= 5
     if str(role.get("id")) in model.preferred_roles:
         score += 35
+    if isinstance(quota_eval, dict):
+        score += int(quota_eval.get("scoreDelta") or 0)
     return score
 
 
@@ -950,6 +956,12 @@ def load_custom_models_support() -> Any:
     import custom_models  # type: ignore
 
     return custom_models
+
+
+def load_pool_quota_support() -> Any:
+    import pool_quota  # type: ignore
+
+    return pool_quota
 
 
 def default_state_dir() -> Path:
@@ -990,6 +1002,7 @@ def merge_custom_and_native_models(
     custom_store: dict[str, Any] | None,
     *,
     include_host_native: bool = False,
+    state_dir: Path | None = None,
 ) -> tuple[dict[str, ModelInfo], dict[str, dict[str, Any]], dict[str, str]]:
     """Merge custom providers, alias mappings, and optional host-native tiers."""
     cm = load_custom_models_support()
@@ -1031,7 +1044,7 @@ def merge_custom_and_native_models(
             )
 
     if include_host_native:
-        for native in cm.build_host_native_entries():
+        for native in cm.build_host_native_entries(state_dir=state_dir):
             nid = native["id"]
             if nid not in merged:
                 merged[nid] = ModelInfo(
@@ -1046,18 +1059,21 @@ def merge_custom_and_native_models(
                     supports_tools=native["supportsTools"],
                     reasoning_levels=native["reasoningLevels"],
                     visibility="list",
-                    specialty="",
+                    specialty=str(native.get("displayName") or ""),
                     metadata_known=True,
                     source="host-native",
                     availability="host-native",
                     pool="local",
                     channel="host-native",
                     provider_id=None,
-                    upstream_model=native["hostSubagentModel"],
+                    upstream_model=native.get("upstreamModel") or native.get("hostSubagentModel") or nid,
                     execution_transport="host-subagent",
                     protocol="host-subagent",
                     preferred_roles=(),
-                    host_subagent_model=native["hostSubagentModel"],
+                    host_subagent_model=native.get("hostSubagentModel"),
+                    host=native.get("host"),
+                    host_name=native.get("hostName"),
+                    model_source=native.get("modelSource"),
                 )
                 alias_to_key[nid.casefold()] = nid
 
@@ -1129,10 +1145,12 @@ def select_role(
     pool_filter: str | None = None,
     prefer_pool: str | None = None,
     allow_host_subagent: bool = False,
+    quota_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     preferred = [str(item) for item in role.get("preferredModels", [])]
     provider_health = get_provider_health(health_state, provider) or {}
     provider_blocked = provider_health.get("state") in ("auth_error", "unauthorized")
+    pq = load_pool_quota_support() if quota_context is not None else None
     scored: list[
         tuple[
             int,
@@ -1141,6 +1159,10 @@ def select_role(
             ModelInfo,
             dict[str, Any] | None,
             list[str],
+            int,
+            int,
+            int,
+            dict[str, Any],
         ]
     ] = []
     rejected: list[dict[str, Any]] = []
@@ -1157,8 +1179,20 @@ def select_role(
         if not accepted:
             rejected.append({"model": model.name, "reason": reason})
             continue
+        q_eval = (
+            pq.evaluate_model_quota(
+                model_name=model.name,
+                pool=model.pool,
+                channel=model.channel,
+                quota_context=quota_context,
+            )
+            if pq is not None
+            else {"scoreDelta": 0, "avoid": False, "tone": "unknown", "reason": None, "warning": None}
+        )
+        if q_eval.get("warning"):
+            warnings = [*warnings, str(q_eval["warning"])]
         score = apply_negative_patterns(
-            preference_score(role, model, model_health),
+            preference_score(role, model, model_health, quota_eval=q_eval),
             model,
             policy,
         )
@@ -1181,6 +1215,7 @@ def select_role(
         else:
             priority = 0
         is_avoided_int = 1 if is_avoided else 0
+        quota_avoid_int = 1 if q_eval.get("avoid") else 0
         pool_miss = (
             0
             if (not prefer_pool or model.pool == prefer_pool)
@@ -1196,11 +1231,14 @@ def select_role(
                 warnings,
                 is_avoided_int,
                 pool_miss,
+                quota_avoid_int,
+                q_eval,
             )
         )
     scored.sort(
         key=lambda item: (
             item[6],
+            item[8],
             item[7],
             -item[0],
             item[1],
@@ -1247,7 +1285,14 @@ def select_role(
         selected_warnings,
         _selected_avoided,
         _selected_pool_miss,
+        _selected_quota_avoid,
+        selected_q_eval,
     ) = scored[0]
+    avoided_quota_notes = [
+        item[9]["reason"]
+        for item in scored
+        if item[8] == 1 and item[9].get("reason")
+    ]
     for name in preferred:
         if name == selected.name:
             break
@@ -1276,6 +1321,8 @@ def select_role(
         warnings,
         _cand_avoided,
         _cand_pool_miss,
+        _cand_quota_avoid,
+        cand_q_eval,
     ) in scored[:max_candidates]:
         cand_row = {
             "model": model.name,
@@ -1298,8 +1345,11 @@ def select_role(
             "health": (
                 model_health.get("state") if model_health else "unverified"
             ),
+            "quotaTone": cand_q_eval.get("tone", "unknown"),
             "warnings": sorted(set(warnings)),
         }
+        if cand_q_eval.get("reason"):
+            cand_row["quotaReason"] = cand_q_eval["reason"]
         if model.host_subagent_model:
             cand_row["hostSubagentModel"] = model.host_subagent_model
         candidates.append(cand_row)
@@ -1328,8 +1378,11 @@ def select_role(
         ),
         "availability": selected.availability,
         "health": selected_health.get("state") if selected_health else "unverified",
+        "quotaTone": selected_q_eval.get("tone", "unknown"),
         "score": selected_score,
     }
+    if selected_q_eval.get("reason"):
+        selected_pair["quotaReason"] = selected_q_eval["reason"]
     if selected.host_subagent_model:
         selected_pair["hostSubagentModel"] = selected.host_subagent_model
     fallback_used = bool(preferred) and selected.name != preferred[0] and (selected.upstream_model or selected.name) != preferred[0]
@@ -1343,6 +1396,10 @@ def select_role(
         reason_parts.append("所有未避让候选均不满足硬条件")
     if fallback_used:
         reason_parts.append("首选或更高排序候选不可用、未公布或已明确避让")
+    if selected_q_eval.get("reason"):
+        reason_parts.append(str(selected_q_eval["reason"]))
+    elif avoided_quota_notes and _selected_quota_avoid == 0:
+        reason_parts.append("已因额度/限流避让：" + avoided_quota_notes[0])
     if selected.context_window:
         reason_parts.append(f"当前窗口 {selected.context_window}")
     return {
@@ -1373,6 +1430,7 @@ def route_roles(
     pool_override: str | None = None,
     prefer_pool: str | None = None,
     allow_host_subagent: bool = False,
+    quota_context: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     role_map = {str(role["id"]): role for role in policy["roles"]}
     if requested_roles:
@@ -1432,36 +1490,40 @@ def route_roles(
         else:
             effective_pool = "auto"
             if role_prefer_pool is None:
-                custom_ok = (
-                    select_role(
-                        role_map[role_id],
-                        policy,
-                        models,
-                        provider=provider,
-                        health_state=health_state,
-                        avoid_models=avoid,
-                        max_candidates=1,
-                        pool_filter="custom",
-                        allow_host_subagent=allow_host_subagent,
-                    ).get("selected")
-                    is not None
-                )
-                local_ok = (
-                    select_role(
-                        role_map[role_id],
-                        policy,
-                        models,
-                        provider=provider,
-                        health_state=health_state,
-                        avoid_models=avoid,
-                        max_candidates=1,
-                        pool_filter="local",
-                        allow_host_subagent=allow_host_subagent,
-                    ).get("selected")
-                    is not None
-                )
+                custom_sel = select_role(
+                    role_map[role_id],
+                    policy,
+                    models,
+                    provider=provider,
+                    health_state=health_state,
+                    avoid_models=avoid,
+                    max_candidates=1,
+                    pool_filter="custom",
+                    allow_host_subagent=allow_host_subagent,
+                    quota_context=quota_context,
+                ).get("selected")
+                local_sel = select_role(
+                    role_map[role_id],
+                    policy,
+                    models,
+                    provider=provider,
+                    health_state=health_state,
+                    avoid_models=avoid,
+                    max_candidates=1,
+                    pool_filter="local",
+                    allow_host_subagent=allow_host_subagent,
+                    quota_context=quota_context,
+                ).get("selected")
+                custom_ok = custom_sel is not None
+                local_ok = local_sel is not None
                 if custom_ok and local_ok:
-                    if role_id == "coding_reviewer" and implementer_pool in {"custom", "local"}:
+                    local_critical = (local_sel or {}).get("quotaTone") == "critical"
+                    custom_critical = (custom_sel or {}).get("quotaTone") == "critical"
+                    if local_critical and not custom_critical:
+                        role_prefer_pool = "custom"
+                    elif custom_critical and not local_critical:
+                        role_prefer_pool = "local"
+                    elif role_id == "coding_reviewer" and implementer_pool in {"custom", "local"}:
                         role_prefer_pool = "local" if implementer_pool == "custom" else "custom"
                     elif auto_pool_counts["custom"] < auto_pool_counts["local"]:
                         role_prefer_pool = "custom"
@@ -1478,6 +1540,7 @@ def route_roles(
             pool_filter=effective_pool,
             prefer_pool=role_prefer_pool,
             allow_host_subagent=allow_host_subagent,
+            quota_context=quota_context,
         )
         if fallback_note:
             role_result["warnings"] = list(role_result.get("warnings") or []) + [fallback_note]
@@ -2962,6 +3025,7 @@ def execute_models(
                     max_candidates=max_attempts,
                     avoid_models=avoid_models,
                     pool_filter=pool,
+                    prefer_pool=prefer_pool,
                 ).get("selected")
                 if not next_check or request_count >= max_attempts:
                     return execution_failure_document(
@@ -2993,6 +3057,7 @@ def execute_models(
                         max_candidates=1,
                         avoid_models=avoid_models,
                         pool_filter=pool,
+                        prefer_pool=prefer_pool,
                     ).get("selected")
                 if alternative is None:
                     timeout_retries[model.name] = 1
@@ -3061,6 +3126,7 @@ def execute_models(
                 max_candidates=max_attempts,
                 avoid_models=avoid_models,
                 pool_filter=pool,
+                prefer_pool=prefer_pool,
             )
             next_selected = next_result.get("selected")
             target_model = (
@@ -3632,6 +3698,8 @@ def build_route_document(
     custom_store: dict[str, Any] | None = None,
     pool_override: str | None = None,
     include_host_native: bool = False,
+    quota_context: dict[str, Any] | None = None,
+    catalog_source: str | None = None,
 ) -> dict[str, Any]:
     split_policy = (custom_store or {}).get("splitPolicy") if custom_store else None
     has_enabled_custom = bool(
@@ -3657,6 +3725,7 @@ def build_route_document(
         split_policy=split_policy,
         pool_override=pool_override,
         allow_host_subagent=allow_host_subagent,
+        quota_context=quota_context,
     )
     roles_with_provider: dict[str, Any] = {}
     for role_id, role in roles.items():
@@ -3693,6 +3762,17 @@ def build_route_document(
         warnings.append(
             f"API provider 健康状态为 {provider_health.get('state')}"
         )
+    if isinstance(quota_context, dict):
+        hn_q = quota_context.get("hostNative") or {}
+        if hn_q.get("anyCritical") or hn_q.get("anyWarning"):
+            tight = hn_q.get("weeklyTightGroups") or []
+            note = f"宿主原生额度预警（最低 {hn_q.get('minPct')}%）"
+            if tight:
+                note += f"；周限吃紧组别: {', '.join(tight)}"
+            warnings.append(note)
+        gw_q = quota_context.get("localGateway") or {}
+        if gw_q.get("available") and gw_q.get("tone") in ("warning", "critical") and gw_q.get("reason"):
+            warnings.append(str(gw_q["reason"]))
 
     advertised = len(live_models) if live_models is not None else 0
     local_only = len([model for model in models.values() if model.availability == "local-only"])
@@ -3702,19 +3782,22 @@ def build_route_document(
     cm = load_custom_models_support()
     effective_store = custom_store or cm.default_store()
     pools_info = cm.pools_summary(models, effective_store)
-    return {
+    source_doc: dict[str, Any] = {
+        "provider": settings.provider,
+        "baseUrl": settings.base_url,
+        "liveModelCount": advertised,
+        "localOnlyCandidateCount": local_only,
+        "excludedImageGenerationCount": excluded_generation,
+        "liveModelsError": live_error,
+    }
+    if catalog_source:
+        source_doc["catalogSource"] = catalog_source
+    route_doc: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "generatedAt": iso_utc(),
         "mode": "offline" if offline else "live",
         "dryRun": dry_run,
-        "source": {
-            "provider": settings.provider,
-            "baseUrl": settings.base_url,
-            "liveModelCount": advertised,
-            "localOnlyCandidateCount": local_only,
-            "excludedImageGenerationCount": excluded_generation,
-            "liveModelsError": live_error,
-        },
+        "source": source_doc,
         "pools": pools_info["counts"],
         "splitPolicy": pools_info["splitPolicy"],
         "agentTeams": {
@@ -3734,6 +3817,9 @@ def build_route_document(
             "该方案不能提供跨模型真正无限长的共享上下文。",
         ],
     }
+    if quota_context is not None:
+        route_doc["quota"] = quota_context
+    return route_doc
 
 
 def route_main(argv: list[str]) -> int:
@@ -3876,6 +3962,7 @@ def route_main(argv: list[str]) -> int:
         models,
         custom_store,
         include_host_native=include_native,
+        state_dir=default_state_dir(),
     )
     requested_roles = parse_roles(args.role)
     probe_records: list[dict[str, Any]] = []
@@ -3901,6 +3988,16 @@ def route_main(argv: list[str]) -> int:
             provider_auth_blocked = True
             live_error = "health probe 返回 HTTP 401；模型降级不能修复 provider 认证"
 
+    pq = load_pool_quota_support()
+    quota_context = pq.collect_quota_summary(
+        gateway_base_url=None if settings.provider == "custom-only" else settings.base_url,
+        gateway_headers=settings.headers,
+        gateway_token=settings.token,
+        offline=args.offline,
+        state_dir=default_state_dir() if custom_auto else None,
+        custom_store=custom_store,
+        health_state=health_state,
+    )
     document = build_route_document(
         policy,
         models,
@@ -3918,6 +4015,8 @@ def route_main(argv: list[str]) -> int:
         custom_store=custom_store,
         pool_override=args.pool,
         include_host_native=include_native,
+        quota_context=quota_context,
+        catalog_source=catalog_path.name if catalog_path else None,
     )
     if custom_warn:
         document["warnings"].append(custom_warn)
@@ -4014,6 +4113,18 @@ def custom_models_main(argv: list[str]) -> int:
     split_p.add_argument("--include-host-native", choices=("true", "false"))
     split_p.add_argument("--default-pool", choices=("auto", "custom", "local", "local-gateway", "host-native"))
     split_p.add_argument("--role-pool", action="append", default=[], help="role=pool，可重复")
+    fetch_p = sub.add_parser("fetch-models", help="拉取自定义供应商上游模型列表")
+    fetch_p.add_argument("--id", help="已保存的供应商 ID")
+    fetch_p.add_argument("--protocol", choices=("openai", "openai-responses", "anthropic", "gemini"))
+    fetch_p.add_argument("--base-url")
+    fetch_p.add_argument("--token-env")
+    test_p = sub.add_parser("test-provider", help="测试自定义供应商连接与最小对话探针")
+    test_p.add_argument("--id", help="已保存的供应商 ID")
+    test_p.add_argument("--protocol", choices=("openai", "openai-responses", "anthropic", "gemini"))
+    test_p.add_argument("--base-url")
+    test_p.add_argument("--token-env")
+    test_p.add_argument("--model", help="指定测试模型 ID")
+    test_p.add_argument("--no-probe", action="store_true", help="只检查 /models 连通性，不发对话探针")
     args = parser.parse_args(argv)
 
     cm = load_custom_models_support()
@@ -4035,7 +4146,7 @@ def custom_models_main(argv: list[str]) -> int:
             or any(v == "host-native" for v in (split_cfg.get("rolePools") or {}).values())
         )
         models_map, _, _ = merge_custom_and_native_models(
-            local_models, store, include_host_native=include_native
+            local_models, store, include_host_native=include_native, state_dir=root
         )
         print(json.dumps(cm.document(root, store=store, error=read_err, models_map=models_map), ensure_ascii=False, indent=2))
         return 0
@@ -4109,6 +4220,34 @@ def custom_models_main(argv: list[str]) -> int:
         saved = cm.save_store(root, {**store, "splitPolicy": split_policy})
         print(json.dumps(saved, ensure_ascii=False, indent=2))
         return 0
+    if args.action == "fetch-models":
+        res = cm.fetch_provider_models(
+            root,
+            {
+                "id": args.id,
+                "protocol": args.protocol,
+                "baseUrl": args.base_url,
+                "tokenEnv": args.token_env,
+            },
+            router_module=sys.modules[__name__],
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.action == "test-provider":
+        res = cm.test_provider_connection(
+            root,
+            {
+                "id": args.id,
+                "protocol": args.protocol,
+                "baseUrl": args.base_url,
+                "tokenEnv": args.token_env,
+                "model": args.model,
+                "probe": not args.no_probe,
+            },
+            router_module=sys.modules[__name__],
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
     return 1
 
 

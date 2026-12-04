@@ -40,6 +40,21 @@ THREAD_STATUSES = frozenset(
         "unknown",
     }
 )
+TELEMETRY_STR_FIELDS = {
+    "phase": 64,
+    "phaseDetail": 128,
+    "backend": 64,
+    "target": 256,
+}
+TELEMETRY_INT_BOUNDS = {
+    "step": (1, 10_000),
+    "maxSteps": (1, 10_000),
+    "elapsedSeconds": (0, 604_800),
+    "silentSeconds": (0, 604_800),
+    "toolCount": (0, 100_000),
+    "retryCount": (0, 1_000),
+}
+ACTIVITY_STATUSES = frozenset({"running", "completed", "failed", "waiting", "unknown"})
 SNAPSHOT_SCOPES = frozenset({"recent", "selected", "all-loaded"})
 HOST_AVAILABILITIES = frozenset(
     {"ready", "not-running", "not-installed", "unsupported", "error"}
@@ -120,9 +135,61 @@ def _reject_duplicate_nonempty_ids(
         seen.add(record_id)
 
 
-def _sanitize_threads(raw_threads: Any) -> list[dict[str, str | None]]:
+def sanitize_thread_telemetry(
+    thread: dict[str, Any],
+    *,
+    field_prefix: str = "thread",
+) -> dict[str, Any]:
+    """Validate optional progress, timing, stall-warning, and activity timeline fields."""
+    out: dict[str, Any] = {}
+    for key, limit in TELEMETRY_STR_FIELDS.items():
+        if key in thread and thread[key] is not None:
+            val = _string_field(thread, key, limit, optional=True)
+            if val:
+                out[key] = val
+    for key in ("startedAt", "updatedAt"):
+        if key in thread and thread[key] is not None:
+            val = _string_field(thread, key, 64, optional=True)
+            if val is not None:
+                parsed = _parse_timestamp(val)
+                out[key] = _format_timestamp(parsed)
+    for key, (low, high) in TELEMETRY_INT_BOUNDS.items():
+        if key in thread and thread[key] is not None:
+            val = thread[key]
+            if type(val) is not int or val < low or val > high:
+                raise ValueError(f"{field_prefix}.{key} must be an integer between {low} and {high}")
+            out[key] = val
+    if "step" in out and "maxSteps" in out and out["maxSteps"] < out["step"]:
+        raise ValueError(f"{field_prefix}.maxSteps must not be less than step")
+    if "stallSuspected" in thread and thread["stallSuspected"] is not None:
+        val = thread["stallSuspected"]
+        if type(val) is not bool:
+            raise ValueError(f"{field_prefix}.stallSuspected must be a boolean")
+        out["stallSuspected"] = val
+    if "recentActivity" in thread and thread["recentActivity"] is not None:
+        items = _expect_list(thread["recentActivity"], f"{field_prefix}.recentActivity", 12)
+        cleaned: list[dict[str, Any]] = []
+        for idx, raw_item in enumerate(items):
+            item = _expect_dict(raw_item, f"{field_prefix}.recentActivity[{idx}]")
+            label = _string_field(item, "label", 120)
+            status = _string_field(item, "status", 32)
+            assert label is not None and status is not None
+            if status not in ACTIVITY_STATUSES:
+                raise ValueError(f"{field_prefix}.recentActivity[{idx}].status is invalid")
+            entry: dict[str, Any] = {"label": label, "status": status}
+            if "durationMs" in item and item["durationMs"] is not None:
+                dur = item["durationMs"]
+                if type(dur) is not int or dur < 0 or dur > 86_400_000:
+                    raise ValueError(f"{field_prefix}.recentActivity[{idx}].durationMs is invalid")
+                entry["durationMs"] = dur
+            cleaned.append(entry)
+        out["recentActivity"] = cleaned
+    return out
+
+
+def _sanitize_threads(raw_threads: Any) -> list[dict[str, Any]]:
     threads = _expect_list(raw_threads, "threads", MAX_THREADS)
-    sanitized: list[dict[str, str | None]] = []
+    sanitized: list[dict[str, Any]] = []
     for index, raw_thread in enumerate(threads):
         thread = _expect_dict(raw_thread, f"threads[{index}]")
         thread_id = _string_field(thread, "id", MAX_ID_LENGTH)
@@ -143,19 +210,19 @@ def _sanitize_threads(raw_threads: Any) -> list[dict[str, str | None]]:
         assert thread_id is not None and status is not None
         if status not in THREAD_STATUSES:
             raise ValueError(f"threads[{index}].status is not supported")
-        sanitized.append(
-            {
-                "id": thread_id,
-                "projectId": project_id,
-                "title": title,
-                "model": model,
-                "modelSource": model_source,
-                "status": status,
-                "parentThreadId": parent_thread_id,
-                "agentName": agent_name,
-                "role": role,
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": thread_id,
+            "projectId": project_id,
+            "title": title,
+            "model": model,
+            "modelSource": model_source,
+            "status": status,
+            "parentThreadId": parent_thread_id,
+            "agentName": agent_name,
+            "role": role,
+        }
+        entry.update(sanitize_thread_telemetry(thread, field_prefix=f"threads[{index}]"))
+        sanitized.append(entry)
     _reject_duplicate_nonempty_ids(sanitized, "threads")
     return sanitized
 
@@ -280,7 +347,10 @@ def write_snapshot(
     unavailable = sanitized["availability"] != "ready"
     if unavailable:
         sanitized["threads"] = [
-            {**thread, "status": "unknown"} for thread in sanitized["threads"]
+            {**thread, "status": "unknown", "stallSuspected": False}
+            if "stallSuspected" in thread
+            else {**thread, "status": "unknown"}
+            for thread in sanitized["threads"]
         ]
     record: dict[str, Any] = {
         **sanitized,
@@ -397,12 +467,18 @@ def read_snapshots(
         if current >= expires_at:
             record["status"] = "stale"
             record["threads"] = [
-                {**thread, "status": "unknown"} for thread in record["threads"]
+                {**thread, "status": "unknown", "stallSuspected": False}
+                if "stallSuspected" in thread
+                else {**thread, "status": "unknown"}
+                for thread in record["threads"]
             ]
         elif record["availability"] != "ready":
             record["status"] = "unavailable"
             record["threads"] = [
-                {**thread, "status": "unknown"} for thread in record["threads"]
+                {**thread, "status": "unknown", "stallSuspected": False}
+                if "stallSuspected" in thread
+                else {**thread, "status": "unknown"}
+                for thread in record["threads"]
             ]
         else:
             record["status"] = "connected"
@@ -420,5 +496,6 @@ __all__ = [
     "SNAPSHOT_SCOPES",
     "THREAD_STATUSES",
     "read_snapshots",
+    "sanitize_thread_telemetry",
     "write_snapshot",
 ]

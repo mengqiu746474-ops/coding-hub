@@ -299,6 +299,10 @@ function clickUpdate() {
       settings: { mode: 'auto', model: null },
       models: [], catalog: { source: 'local' }, fallback: { enabled: true },
     });
+    if (url === '/api/agent-paths') return response(true, {
+      store: { schemaVersion: 1, defaultInstallRoot: 'D:\\工具', preferInstallDirForData: true, agents: [] },
+      resolved: [],
+    });
     if (url === '/api/muse-browser') return response(true, {
       settings: { port: 9222, browser: 'default' },
       status: { state: 'ready', browserRunning: true, loggedIn: true, composerReady: true, message: '已连接' },
@@ -315,10 +319,54 @@ function clickUpdate() {
   await flush();
   assert.deepEqual(startupRequests, [
     '/assets/runtime-location.json', '/api/snapshot', '/api/components',
-    '/api/review-settings', '/api/muse-browser',
+    '/api/review-settings', '/api/agent-paths', '/api/muse-browser',
   ]);
   assert.equal(run('state.ready'), true);
   assert.equal(navigations.length, 1);
+
+  const html = fs.readFileSync(path.join(process.argv[1], 'index.html'), 'utf8');
+  assert.match(html, /任务路由/);
+  assert.match(html, /id="overview-quota"/);
+  assert.match(html, /id="custom-provider-test"/);
+  assert.match(html, /id="custom-provider-fetch"/);
+  run('updateView()');
+  assert.match(context.document.title || '', /任务路由/);
+
+  context.richSnap = {
+    counts: { activeProjects: 1, activeTurns: 1, active: 1, native: 0, api: 1, muse: 0, waiting: 0, unknown: 0 },
+    projects: [], coverage: {}, components: {},
+    quotaSummary: {
+      hostNative: {
+        available: true, overallTone: 'warning', minPct: 14,
+        groups: { gemini: { group: 'gemini', label: 'Gemini 4', displayTone: 'warning', weeklyTight: true, fiveHour: { pct: 55, tone: 'ok' }, weekly: { pct: 14, tone: 'warning' } } },
+      },
+      localGateway: { configured: true, available: true, tone: 'warning', accountsReady: 2, rateLimited10m: 1, expiringPriority: 0 },
+      customPool: { enabledProviders: 1, enabledModels: 3, blockedProviders: 0, degradedProviders: 0, tone: 'ok' },
+    },
+    agents: [{
+      agentId: 'w-stall', source: 'api', model: 'gpt-6.1-sol', status: 'working',
+      phase: 'streaming', step: 3, maxSteps: 9, elapsedSeconds: 125, silentSeconds: 95, stallSuspected: true,
+      recentActivity: [{ label: 'run_command', status: 'completed', durationMs: 420 }],
+    }],
+    projectTree: [{
+      name: '任务路由', path: 'C:/repo', chats: [{
+        sessionId: 'chat-rich', title: '流式调试', status: 'working',
+        phase: 'streaming', elapsedSeconds: 125, silentSeconds: 95, stallSuspected: true,
+        agents: [{
+          agentId: 'w-stall', agentName: '长思考成员', role: 'implementer', status: 'working',
+          phase: 'tool', phaseDetail: 'read_file', step: 3, maxSteps: 9, elapsedSeconds: 45,
+          recentActivity: [{ label: 'read_file', status: 'running' }],
+        }],
+      }],
+    }],
+  };
+  element('agent-search').value = '';
+  run("state.source = ''; state.snapshot = richSnap; renderSnapshot(richSnap)");
+  assert.match(element('overview-quota').textContent, /Gemini 4.*周限吃紧.*5h55%.*周14%/);
+  assert.match(element('overview-quota').textContent, /就绪账号 2 · 10m 限流 1/);
+  assert.match(element('overview-quota').textContent, /1 渠道 \/ 3 模型/);
+  assert.match(element('project-agents').textContent, /疑似静默断流.*仅预警/);
+  assert.match(element('project-agents').textContent, /执行工具：read_file · 步骤 3\/9 · 用时 45s/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         result = subprocess.run(

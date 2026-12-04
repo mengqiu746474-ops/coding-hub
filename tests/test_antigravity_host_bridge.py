@@ -230,5 +230,47 @@ class AntigravityHostBridgeTest(unittest.TestCase):
         self.assertEqual(persistent.calls, 2)
 
 
+    def test_phase_steps_elapsed_and_90s_silent_stall_warning(self):
+        self.worker(
+            "stalled-worker",
+            phase="streaming",
+            phaseDetail="waiting-chunk",
+            backend="api",
+            step=4,
+            maxSteps=10,
+            toolCount=3,
+            startedAt=(self.now - 140) * 1000,
+            updatedAt=(self.now - 95) * 1000,
+            recentActivity=[{"label": "read_file", "status": "completed", "durationMs": 120}],
+        )
+        self.worker(
+            "retrying-worker",
+            phase="retrying",
+            retryCount=2,
+            startedAt=(self.now - 120) * 1000,
+            updatedAt=(self.now - 95) * 1000,
+        )
+        payload = self.snapshot()
+        by_id = {t["id"]: t for t in payload["threads"]}
+        stalled = by_id["stalled-worker"]
+        self.assertEqual(stalled["phase"], "streaming")
+        self.assertEqual(stalled["step"], 4)
+        self.assertEqual(stalled["maxSteps"], 10)
+        self.assertGreaterEqual(stalled["elapsedSeconds"], 139)
+        self.assertGreaterEqual(stalled["silentSeconds"], 94)
+        self.assertTrue(stalled["stallSuspected"])
+        self.assertEqual(stalled["recentActivity"][0]["label"], "read_file")
+
+        retrying = by_id["retrying-worker"]
+        self.assertEqual(retrying["phase"], "retrying")
+        self.assertFalse(retrying["stallSuspected"])
+
+        merged = self.publish(payload)
+        agent_doc = next(a for a in merged["agents"] if a["agentId"] == "stalled-worker")
+        self.assertTrue(agent_doc["stallSuspected"])
+        self.assertEqual(agent_doc["step"], 4)
+        self.assertEqual(agent_doc["maxSteps"], 10)
+
+
 if __name__ == "__main__":
     unittest.main()

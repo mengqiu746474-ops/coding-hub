@@ -435,12 +435,14 @@ class RouterInvoker:
                     raise
                 local = {}
             stage = "获取实时模型目录"
-            try:
-                live = router.fetch_live_models(settings, timeout)
-            except api_err:
-                if not has_custom:
-                    raise
-                live = None
+            live = None
+            if settings.provider != "custom-only":
+                try:
+                    live = router.fetch_live_models(settings, timeout)
+                except api_err:
+                    if not has_custom:
+                        raise
+                    live = None
             models = router.merge_model_metadata(local, live)
             custom_providers, alias_to_key = {}, {}
             if has_custom:

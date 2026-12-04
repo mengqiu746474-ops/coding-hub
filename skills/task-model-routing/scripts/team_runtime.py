@@ -39,6 +39,7 @@ DEFAULT_HEARTBEAT_SECONDS = 2.0
 NATIVE_LEASE_SECONDS = 45.0
 ACTIVE_TURN_SECONDS = 30 * 60.0
 OBSERVATION_SECONDS = 45.0
+STALL_SILENT_SECONDS = 90
 SQLITE_BUSY_MS = 400
 ROUTE_FIELDS = {
     "requestedModel": "requested_model",
@@ -46,6 +47,95 @@ ROUTE_FIELDS = {
     "routeSource": "route_source",
     "selectionLabel": "selection_label",
 }
+_RUNTIME_TELEMETRY_KEYS = (
+    "phase", "phaseDetail", "step", "maxSteps", "backend", "target",
+    "elapsedSeconds", "silentSeconds", "stallSuspected", "toolCount",
+    "retryCount", "recentActivity",
+)
+
+
+def _elapsed_since_iso(iso_text: str | None, now_epoch: float) -> int | None:
+    if not isinstance(iso_text, str) or not iso_text.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_text.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0, min(604_800, int(round(now_epoch - dt.timestamp()))))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _update_telemetry_meta(meta: dict[str, Any], event: str, payload: dict[str, Any], now_iso: str) -> dict[str, Any]:
+    out = dict(meta)
+    explicit_phase = _field(payload.get("phase"))
+    tool_name = _field(payload.get("toolName") or payload.get("tool_name"))
+    phase_detail = _field(payload.get("phaseDetail")) or tool_name
+    if event in {"PreToolUse", "PostToolUse"}:
+        phase = explicit_phase or ("tool" if event == "PreToolUse" else "thinking")
+    elif event == "PreModelRequest":
+        phase = explicit_phase or "thinking"
+    elif event == "PostModelRequest":
+        phase = explicit_phase or "streaming"
+    elif event in {"UserPromptSubmit", "SubagentStart"}:
+        phase = explicit_phase or "waiting"
+    else:
+        phase = explicit_phase
+    if phase:
+        out["phase"] = phase[:64]
+    if phase_detail:
+        out["phaseDetail"] = phase_detail[:128]
+    out["lastProgressAt"] = now_iso
+    if tool_name and event in {"PreToolUse", "PostToolUse"}:
+        trail = list(out.get("recentActivity") or []) if isinstance(out.get("recentActivity"), list) else []
+        if event == "PreToolUse":
+            count = int(out.get("toolCount") or 0) + 1
+            out["toolCount"] = count
+            trail.append({"label": tool_name[:120], "status": "running", "_startedAt": now_iso})
+        else:
+            updated = False
+            for item in reversed(trail):
+                if isinstance(item, dict) and item.get("label") == tool_name[:120] and item.get("status") == "running":
+                    item["status"] = "completed"
+                    started = item.pop("_startedAt", None)
+                    if started:
+                        try:
+                            s_dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+                            n_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+                            item["durationMs"] = max(0, min(86_400_000, int(round((n_dt - s_dt).total_seconds() * 1000))))
+                        except (ValueError, OverflowError):
+                            pass
+                    updated = True
+                    break
+            if not updated:
+                out["toolCount"] = int(out.get("toolCount") or 0) + 1
+                trail.append({"label": tool_name[:120], "status": "completed"})
+        out["recentActivity"] = trail[-8:]
+    for key in ("step", "maxSteps", "retryCount"):
+        val = payload.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            out[key] = min(val, 10_000)
+    backend = _field(payload.get("backend"))
+    if backend:
+        out["backend"] = backend[:64]
+    return out
+
+
+def _sanitize_runtime_trail(raw: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(raw, list):
+        return None
+    cleaned = []
+    for item in raw[-8:]:
+        if not isinstance(item, dict) or not isinstance(item.get("label"), str):
+            continue
+        row: dict[str, Any] = {
+            "label": item["label"][:120],
+            "status": item.get("status") if item.get("status") in {"running", "completed", "failed", "waiting", "unknown"} else "unknown",
+        }
+        if isinstance(item.get("durationMs"), int) and not isinstance(item.get("durationMs"), bool):
+            row["durationMs"] = max(0, min(86_400_000, item["durationMs"]))
+        cleaned.append(row)
+    return cleaned or None
 
 
 def _field(value: Any) -> str | None:
@@ -443,6 +533,18 @@ class Activity:
 
     def update_route(self, **fields: Any) -> None:
         self.routing.update(_route_fields(fields))
+        extra_meta = {}
+        for key in ("phase", "phaseDetail", "backend"):
+            val = _field(fields.get(key))
+            if val:
+                extra_meta[key] = val
+        for key in ("step", "maxSteps", "toolCount", "retryCount"):
+            val = fields.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                extra_meta[key] = val
+        if extra_meta:
+            extra_meta["lastProgressAt"] = utc_now()
+            self.routing.update(extra_meta)
         if not self._entered:
             return
         conn = None
@@ -670,7 +772,8 @@ def native_event(payload: dict[str, Any], *, owner_pid: int | None = None) -> No
         event = _field(payload.get("hook_event_name"))
         if event not in {
             "UserPromptSubmit", "SubagentStart", "SubagentStop",
-            "PreModelRequest", "PostModelRequest", "Stop", "Interrupt", "SessionEnd",
+            "PreModelRequest", "PostModelRequest", "PreToolUse", "PostToolUse",
+            "Stop", "Interrupt", "SessionEnd",
         }:
             return
         agent_id = _field(payload.get("agent_id"))
@@ -710,7 +813,7 @@ def native_event(payload: dict[str, Any], *, owner_pid: int | None = None) -> No
                 _end_native_leases(conn, session=session, turn=None, status="ended", now=now)
 
             row = None
-            if agent_id and event in {"SubagentStart", "SubagentStop", "PreModelRequest", "PostModelRequest"}:
+            if agent_id and event in {"SubagentStart", "SubagentStop", "PreModelRequest", "PostModelRequest", "PreToolUse", "PostToolUse"}:
                 row = _native_lease(
                     conn, agent_id, session, turn, project_key,
                     require_project_match=event == "SubagentStart" and project_key is not None,
@@ -760,10 +863,13 @@ def native_event(payload: dict[str, Any], *, owner_pid: int | None = None) -> No
             elif scope_open and not child_ended and (
                 (event == "SubagentStart" and agent_id and (row is None or row["ended_at"] is None))
                 or (row is not None and row["ended_at"] is None
-                    and event in {"PreModelRequest", "PostModelRequest"})
+                    and event in {"PreModelRequest", "PostModelRequest", "PreToolUse", "PostToolUse"})
             ):
                 previous = _metadata(row["metadata_json"]) if row is not None else {}
-                metadata = {**_route_fields(previous), **_host_fields(previous), **routing, **host_meta}
+                metadata = _update_telemetry_meta({**_route_fields(previous), **_host_fields(previous), **routing, **host_meta}, event, payload, now)
+                for key in ("toolCount", "step", "maxSteps", "retryCount", "recentActivity"):
+                    if key in previous and key not in metadata:
+                        metadata[key] = previous[key]
                 for key, value in (("sessionId", session), ("turnId", turn),
                                    ("permissionMode", _field(payload.get("permission_mode")))):
                     value = value or _field(previous.get(key))
@@ -795,15 +901,18 @@ def native_event(payload: dict[str, Any], *, owner_pid: int | None = None) -> No
                 if (
                     turn
                     and project_key
-                    and event in {"UserPromptSubmit", "PreModelRequest", "PostModelRequest"}
+                    and event in {"UserPromptSubmit", "PreModelRequest", "PostModelRequest", "PreToolUse", "PostToolUse"}
                     and row is None
                     and scope_open
                     and not child_ended
                 ):
+                    turn_existing = _active_turn(conn, session, turn)
+                    turn_prev = _metadata(turn_existing["metadata_json"]) if turn_existing is not None else {}
+                    turn_extra = _update_telemetry_meta({**turn_prev, **host_meta}, event, payload, now)
                     _upsert_active_turn(
                         conn, session=session, turn=turn,
                         project_key=project_key, project_path=project_path,
-                        model=model, routing=routing, extra=host_meta, now=now,
+                        model=model, routing=routing, extra=turn_extra, now=now,
                         expires=time.time() + ACTIVE_TURN_SECONDS,
                     )
                 elif event in {"Stop", "Interrupt"}:
@@ -903,7 +1012,11 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
             continue
         meta = _metadata(row["metadata_json"])
         routing = _route_fields(meta)
-        agents.append({
+        elapsed_sec = _elapsed_since_iso(row["started_at"], now_epoch)
+        silent_sec = _elapsed_since_iso(meta.get("lastProgressAt"), now_epoch) if state in {"active", "working", "running"} else None
+        phase = meta.get("phase")
+        stall = bool(fresh and state in {"active", "working", "running"} and phase != "retrying" and silent_sec is not None and silent_sec >= STALL_SILENT_SECONDS)
+        agent_doc: dict[str, Any] = {
             "leaseId": row["lease_id"], "source": row["source"], "agentId": row["agent_id"],
             "model": row["model"], "project": row["project_path"], "role": row["role"],
             "taskId": row["task_id"], "status": state, "pid": row["pid"],
@@ -916,7 +1029,23 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
             **({"harnessName": meta["harnessName"]} if meta.get("harnessName") else {}),
             "sessionId": meta.get("sessionId"), "turnId": meta.get("turnId"),
             **{name: routing.get(name) for name in ROUTE_FIELDS},
-        })
+        }
+        if phase:
+            agent_doc["phase"] = phase
+        if meta.get("phaseDetail"):
+            agent_doc["phaseDetail"] = meta["phaseDetail"]
+        for int_key in ("step", "maxSteps", "toolCount", "retryCount"):
+            if isinstance(meta.get(int_key), int):
+                agent_doc[int_key] = meta[int_key]
+        if elapsed_sec is not None:
+            agent_doc["elapsedSeconds"] = elapsed_sec
+        if silent_sec is not None:
+            agent_doc["silentSeconds"] = silent_sec
+            agent_doc["stallSuspected"] = stall
+        trail = _sanitize_runtime_trail(meta.get("recentActivity"))
+        if trail:
+            agent_doc["recentActivity"] = trail
+        agents.append(agent_doc)
         if state in {"unknown", "waiting"}:
             counts[state] += 1
             continue
@@ -947,6 +1076,10 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
         route_source = routing.get("routeSource") or row["route_source"]
         selection_label = routing.get("selectionLabel") or row["selection_label"]
         host_meta = _host_fields({**meta, "routeSource": route_source})
+        turn_elapsed = _elapsed_since_iso(row["started_at"], now_epoch)
+        turn_silent = _elapsed_since_iso(meta.get("lastProgressAt"), now_epoch)
+        turn_phase = meta.get("phase")
+        turn_stall = bool(turn_phase != "retrying" and turn_silent is not None and turn_silent >= STALL_SILENT_SECONDS)
         turn = {
             "sessionId": row["session_id"],
             "turnId": row["turn_id"],
@@ -964,6 +1097,20 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
             "selectionLabel": selection_label,
             **host_meta,
         }
+        if turn_phase:
+            turn["phase"] = turn_phase
+        if meta.get("phaseDetail"):
+            turn["phaseDetail"] = meta["phaseDetail"]
+        if isinstance(meta.get("toolCount"), int):
+            turn["toolCount"] = meta["toolCount"]
+        if turn_elapsed is not None:
+            turn["elapsedSeconds"] = turn_elapsed
+        if turn_silent is not None:
+            turn["silentSeconds"] = turn_silent
+            turn["stallSuspected"] = turn_stall
+        turn_trail = _sanitize_runtime_trail(meta.get("recentActivity"))
+        if turn_trail:
+            turn["recentActivity"] = turn_trail
         active_turns.append(turn)
         active_sources.add("native")
         active_projects.add(row["project_key"])

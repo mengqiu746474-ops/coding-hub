@@ -141,7 +141,9 @@
         "gpt-6.1-terra"
       ],
       "preferencePatterns": [
+        { "pattern": "carbon", "bonus": 70, "reason": "轻量 Carbon 候选" },
         { "pattern": "flash", "bonus": 65, "reason": "轻量快速候选" },
+        { "pattern": "neon|sonnet", "bonus": 55, "reason": "快速 Neon / Sonnet 候选" },
         { "pattern": "(^|[-_.])(mini|lite|small|fast)($|[-_.])", "bonus": 35, "reason": "轻量命名候选" },
         { "pattern": "terra", "bonus": 10, "reason": "Terra 通用候选" }
       ]

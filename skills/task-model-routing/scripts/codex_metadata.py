@@ -404,7 +404,10 @@ def build_project_tree(
             children.setdefault(parent, []).append(rows[sid])
     live_statuses = {'active', 'working', 'running'}
     route_fields = ('model', 'requestedModel', 'actualModel', 'routeSource', 'selectionLabel', 'role',
-                    'heartbeatAt', 'expiresAt', 'harness', 'harnessName')
+                    'heartbeatAt', 'expiresAt', 'harness', 'harnessName',
+                    'phase', 'phaseDetail', 'backend', 'target', 'step', 'maxSteps',
+                    'startedAt', 'updatedAt', 'elapsedSeconds', 'silentSeconds',
+                    'stallSuspected', 'toolCount', 'retryCount', 'recentActivity')
     host_titles = {'antigravity': 'Antigravity', 'claude-code': 'Claude Code', 'workbuddy': 'WorkBuddy'}
 
     def foreign_harness(record):

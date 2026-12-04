@@ -1622,5 +1622,245 @@ class CheckpointTests(unittest.TestCase):
                 )
 
 
+class QuotaAwareRoutingTests(unittest.TestCase):
+    def test_host_native_quota_strips_emails_and_avoids_tight_pool(self):
+        import pool_quota
+
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            pt_dir = temp / "powertools"
+            pt_dir.mkdir()
+            secret_email = "private-user@secret.example.com"
+            now_ms = 1_800_000_000_000
+            samples = [
+                {
+                    "id": f"{secret_email}::gemini-5h",
+                    "resetTimeMs": now_ms + 3_600_000,
+                    "active": True,
+                    "lastAt": now_ms - 5_000,
+                    "checkpoints": [{"fraction": 0.65}],
+                },
+                {
+                    "id": f"{secret_email}::gemini-weekly",
+                    "resetTimeMs": now_ms + 86_400_000,
+                    "active": True,
+                    "lastAt": now_ms - 5_000,
+                    "checkpoints": [{"fraction": 0.08}],
+                },
+                {
+                    "id": f"{secret_email}::3p-5h",
+                    "resetTimeMs": now_ms + 3_600_000,
+                    "active": True,
+                    "lastAt": now_ms - 5_000,
+                    "checkpoints": [{"fraction": 0.05}],
+                },
+            ]
+            (pt_dir / "quota-samples.json").write_text(
+                json.dumps(samples), encoding="utf-8"
+            )
+            hn_quota = pool_quota.read_host_native_quota(
+                quota_path=pt_dir / "quota-samples.json", now_ms=now_ms
+            )
+            serialized = json.dumps(hn_quota, ensure_ascii=False)
+            self.assertNotIn("secret.example.com", serialized)
+            self.assertNotIn("@", serialized)
+            self.assertTrue(hn_quota["groups"]["gemini"]["weeklyTight"])
+            self.assertTrue(hn_quota["avoidRecommended"])
+
+            # Expired sample resets and must not permanently avoid host-native.
+            samples_reset = [
+                {
+                    "id": f"{secret_email}::3p-5h",
+                    "resetTimeMs": now_ms - 1_000,
+                    "active": True,
+                    "lastAt": now_ms - 2_000,
+                    "checkpoints": [{"fraction": 0.0}],
+                }
+            ]
+            (pt_dir / "quota-samples.json").write_text(
+                json.dumps(samples_reset), encoding="utf-8"
+            )
+            reset_quota = pool_quota.read_host_native_quota(
+                quota_path=pt_dir / "quota-samples.json", now_ms=now_ms
+            )
+            self.assertTrue(reset_quota["groups"]["3p"]["fiveHour"]["isReset"])
+            self.assertFalse(reset_quota["avoidRecommended"])
+
+            models = {
+                "host-native/pro": router.ModelInfo(
+                    name="host-native/pro",
+                    context_window=1000000,
+                    max_context_window=1000000,
+                    auto_compact_token_limit=None,
+                    max_output_tokens=65536,
+                    input_modalities=("text", "image"),
+                    output_modalities=("text",),
+                    tool_mode="host_subagent",
+                    supports_tools=True,
+                    reasoning_levels=("high",),
+                    visibility="list",
+                    specialty="",
+                    metadata_known=True,
+                    source="host-native",
+                    availability="host-native",
+                    pool="local",
+                    channel="host-native",
+                    execution_transport="host-subagent",
+                    protocol="host-subagent",
+                    host_subagent_model="pro",
+                ),
+                "gpt-6.1-sol": make_model("gpt-6.1-sol"),
+            }
+            policy = router.load_policy(
+                PROJECT_ROOT / "skills" / "task-model-routing" / "assets" / "agentteams-routing.json"
+            )
+            routed = router.route_roles(
+                policy,
+                models,
+                provider="local",
+                health_state=router.empty_health_state(),
+                requested_roles=["coding_implementer"],
+                allow_host_subagent=True,
+                quota_context={"hostNative": hn_quota, "localGateway": {"available": False}},
+            )
+            self.assertEqual(
+                routed["coding_implementer"]["selected"]["model"], "gpt-6.1-sol"
+            )
+            self.assertIn("已因额度/限流避让", routed["coding_implementer"]["selectionReason"])
+
+    def test_gateway_exhausted_health_avoids_local_and_offline_makes_zero_network_calls(self):
+        import pool_quota
+
+        with tempfile.TemporaryDirectory() as temporary:
+            temp = Path(temporary)
+            catalog_path = temp / "catalog.json"
+            config_path = temp / "config.toml"
+            policy_path = temp / "policy.json"
+            state_dir = temp / "state"
+            state_dir.mkdir()
+            catalog_path.write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {
+                                "id": "gw-model",
+                                "context_window": 256000,
+                                "supports_tools": True,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            policy_path.write_text(
+                json.dumps(
+                    {
+                        "roles": [
+                            {
+                                "id": "coding_implementer",
+                                "minimumContext": 64000,
+                                "requireText": True,
+                                "requireTools": True,
+                                "preferredModels": ["gw-model"],
+                                "preferencePatterns": [],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config_path.write_text(
+                "\n".join(
+                    [
+                        'model_provider = "gw"',
+                        "[model_providers.gw]",
+                        'base_url = "http://127.0.0.1:19999/v1"',
+                        'wire_api = "responses"',
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("offline must make 0 HTTP calls")):
+                offline_gw = pool_quota.read_local_gateway_health(
+                    base_url="http://127.0.0.1:19999/v1",
+                    offline=True,
+                    state_dir=state_dir,
+                )
+                self.assertEqual(offline_gw["status"], "offline-skipped")
+                out_path = temp / "offline-route.json"
+                code = router.route_main(
+                    [
+                        "--policy",
+                        str(policy_path),
+                        "--catalog",
+                        str(catalog_path),
+                        "--config",
+                        str(config_path),
+                        "--no-custom-models",
+                        "--offline",
+                        "--dry-run",
+                        "--output",
+                        str(out_path),
+                        "--quiet",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            offline_doc = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(offline_doc["quota"]["localGateway"]["status"], "offline-skipped")
+
+            # Live exhausted gateway (/health accounts_ready=0) diverts to custom pool cleanly.
+            gw_exhausted = {
+                "configured": True,
+                "available": True,
+                "status": "exhausted",
+                "tone": "critical",
+                "accountsReady": 0,
+                "expiringPriority": 0,
+                "rateLimited10m": 4,
+                "avoidRecommended": True,
+                "reason": "本地网关就绪账号为 0（accounts_ready=0）",
+            }
+            custom_m = router.ModelInfo(
+                name="prov_c::custom-coder",
+                context_window=200000,
+                max_context_window=200000,
+                auto_compact_token_limit=None,
+                max_output_tokens=32768,
+                input_modalities=("text",),
+                output_modalities=("text",),
+                tool_mode="function_calling",
+                supports_tools=True,
+                reasoning_levels=("high",),
+                visibility="list",
+                specialty="",
+                metadata_known=True,
+                source="custom:manual",
+                availability="advertised",
+                pool="custom",
+                channel="custom:prov_c",
+                provider_id="prov_c",
+                upstream_model="custom-coder",
+                execution_transport="http-api",
+                protocol="openai",
+            )
+            gw_m = make_model("gw-model")
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+            routed = router.route_roles(
+                policy,
+                {"gw-model": gw_m, "prov_c::custom-coder": custom_m},
+                provider="gw",
+                health_state=router.empty_health_state(),
+                requested_roles=["coding_implementer"],
+                quota_context={"hostNative": {"available": False}, "localGateway": gw_exhausted},
+            )
+            self.assertEqual(
+                routed["coding_implementer"]["selected"]["model"],
+                "prov_c::custom-coder",
+            )
+            self.assertEqual(
+                routed["coding_implementer"]["candidates"][1]["quotaTone"], "critical"
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

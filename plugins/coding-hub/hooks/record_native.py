@@ -47,6 +47,10 @@ WHITELIST = {
     "taskId",
     "turn_id",
     "status",
+    "phase",
+    "phaseDetail",
+    "tool_name",
+    "toolName",
     # Antigravity camelCase metadata-only fields (never lastUserInput / transcriptPath)
     "hookEventName",
     "conversationId",
@@ -454,6 +458,8 @@ def _normalize_for_runtime(event: dict[str, Any], host: str) -> dict[str, Any] |
     if not cwd and isinstance(event.get("workspacePaths"), list) and event["workspacePaths"]:
         cwd = _safe_str(event["workspacePaths"][0], limit=4096)
     model = _safe_str(event.get("modelName")) or _safe_str(event.get("model"))
+    tool_name = _safe_str(event.get("toolName") or event.get("tool_name"), limit=120)
+    explicit_phase = _safe_str(event.get("phase"), limit=64)
 
     normalized: dict[str, Any] = {
         "hook_event_name": mapped_event,
@@ -468,6 +474,16 @@ def _normalize_for_runtime(event: dict[str, Any], host: str) -> dict[str, Any] |
     if model:
         normalized["model"] = model
         normalized["actualModel"] = model
+    if tool_name:
+        normalized["toolName"] = tool_name
+    if explicit_phase:
+        normalized["phase"] = explicit_phase
+    elif "Tool" in hook_name or tool_name:
+        normalized["phase"] = "tool"
+    elif mapped_event == "PreModelRequest":
+        normalized["phase"] = "thinking"
+    elif mapped_event == "PostModelRequest":
+        normalized["phase"] = "streaming"
     return normalized
 
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>运行控制台 · 编程综合体</title>
+  <title>运行控制台 · 任务路由</title>
   <script>
     if (location.protocol === "file:") location.replace("http://127.0.0.1:8766/" + location.hash);
   </script>
@@ -17,7 +17,7 @@
     <header class="topbar">
       <a class="brand" href="#overview">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="m8 9 3 3-3 3m5 0h3"/></svg></span>
-        编程综合体
+        任务路由
       </a>
       <div class="topbar-context">
         <span class="workspace">本机运行控制台</span>
@@ -65,6 +65,15 @@
             <div class="metric"><dt>状态未知</dt><dd data-count="unknown">—</dd></div>
           </dl>
           <p class="metric-help">活跃项目按目录去重；顶层任务是聊天中的主工作流；活跃子代理只统计明确的子代理启动事件。</p>
+        </section>
+
+        <section class="project-activity" aria-labelledby="overview-quota-title">
+          <div class="section-heading">
+            <div><h2 id="overview-quota-title">多池剩余额度</h2><p class="section-caption">只读聚合宿主原生 5h/周限额、本地网关可用账号与自定义池健康状态（不含邮箱与密钥）</p></div>
+            <a href="#custom-models" class="text-action">路由与渠道 <span aria-hidden="true">→</span></a>
+          </div>
+          <div id="overview-quota" class="quota-grid" hidden></div>
+          <p id="overview-quota-empty" class="empty empty-framed">尚未读取到多池额度样本。</p>
         </section>
 
         <section class="project-activity" aria-labelledby="host-sources-title">
@@ -372,9 +381,11 @@
                 <button id="custom-route-preview" type="button">预览路由拆分</button>
               </div>
               <p id="custom-pool-summary" class="field-help">等待加载模型池统计。</p>
+              <p id="custom-catalog-origin" class="field-help"></p>
               <p id="custom-models-status" class="feedback" role="status" hidden></p>
             </div>
           </div>
+          <div id="custom-host-models-summary" class="quota-grid host-plan-grid" hidden></div>
         </section>
 
         <section class="settings" aria-labelledby="custom-provider-title">
@@ -408,24 +419,37 @@
               <label for="custom-provider-tokenenv">密钥环境变量与窗口</label>
               <div class="custom-grid-2">
                 <input id="custom-provider-tokenenv" type="text" placeholder="可选环境变量名，如 CUSTOM_API_KEY（不填明文密钥）" autocomplete="off" spellcheck="false">
-                <input id="custom-provider-context" type="number" min="1024" max="10000000" step="1024" value="128000" placeholder="默认上下文窗口">
+                <input id="custom-provider-context" type="number" min="1024" max="10000000" step="1024" value="200000" placeholder="默认上下文窗口">
+              </div>
+            </div>
+            <div class="settings-row">
+              <label for="custom-provider-apikey">临时测试密钥</label>
+              <div class="review-model-controls">
+                <input id="custom-provider-apikey" type="password" autocomplete="off" spellcheck="false"
+                  placeholder="可选：仅用于本次「测试连接」与「同步上游模型」，绝不落盘保存">
+                <p class="field-help">未设环境变量时可直接在此输入临时 Key 点击测试或拉取模型；保存渠道时会自动清空、不会持久化明文密钥。</p>
               </div>
             </div>
             <div class="settings-row">
               <label for="custom-provider-models">自定义模型与映射</label>
               <div class="review-model-controls">
-                <textarea id="custom-provider-models" rows="2" placeholder="模型 ID（逗号或换行分隔），例如：qwen2.5-coder:32b, deepseek-chat"></textarea>
+                <textarea id="custom-provider-models" rows="2" placeholder="模型 ID（逗号或换行分隔），可点击下方「同步上游模型」自动填充"></textarea>
                 <textarea id="custom-provider-mapping" rows="2" placeholder="可选模型映射（每行一条 别名=上游模型），例如：custom-coder=qwen2.5-coder:32b"></textarea>
-                <p class="field-help">参考 Sub2API 的自定义模型与映射机制：保存后同时进入路由目录和审查模型候选。</p>
+                <p class="field-help">支持一键测试连接与拉取上游模型；保存后同时进入路由目录和审查模型候选。</p>
               </div>
             </div>
             <div class="settings-row review-save-row">
               <div>
-                <p class="settings-label">提交渠道</p>
-                <p class="settings-help">同名 ID 将更新原渠道配置。</p>
+                <p class="settings-label">连接测试与提交</p>
+                <p class="settings-help">建议先测活与同步模型，再保存渠道；同名 ID 将更新原渠道配置。</p>
               </div>
-              <div class="form-actions">
-                <button id="custom-provider-save" class="primary" type="submit">添加／更新自定义渠道</button>
+              <div class="review-model-controls">
+                <div class="form-actions custom-form-actions">
+                  <button id="custom-provider-test" type="button">测试连接</button>
+                  <button id="custom-provider-fetch" type="button">同步上游模型</button>
+                  <button id="custom-provider-save" class="primary" type="submit">添加／更新自定义渠道</button>
+                </div>
+                <p id="custom-provider-test-result" class="feedback custom-provider-feedback" role="status" hidden></p>
               </div>
             </div>
           </form>
@@ -446,7 +470,7 @@
               <div class="review-model-controls">
                 <label class="review-mode-choice">
                   <input id="custom-include-host-native" type="checkbox" checked>
-                  <span>将宿主自有模型档位（如 Antigravity 的 Pro / Flash / Flash Lite）纳入本地自有池</span>
+                  <span>自动检测当前宿主（Antigravity / WorkBuddy / Codex / Pi / Claude Code）并将其原生或本地套餐模型纳入本地自有池</span>
                 </label>
                 <div class="custom-role-row">
                   <label for="custom-default-pool">默认路由池</label>
@@ -539,10 +563,87 @@
           <p id="upstream-components-empty" class="empty empty-framed">正在读取第三方上游组件。</p>
         </section>
 
+        <section class="settings" aria-labelledby="agent-paths-title">
+          <div class="section-heading">
+            <div>
+              <h2 id="agent-paths-title">Agent 安装与数据目录</h2>
+              <p class="section-caption">未指定目录时，默认将环境安装与数据保存直接放到当前所在 Agent 软件目录；有指定放指定目录；强依赖系统盘组件哪怕指定其他盘也强制装回系统盘，并兼容中文与特殊符号路径。</p>
+            </div>
+          </div>
+          <form id="agent-paths-defaults-form" novalidate>
+            <div class="settings-row">
+              <label for="agent-default-install-root">默认软件根目录</label>
+              <div class="custom-grid-2">
+                <input id="agent-default-install-root" type="text" placeholder="留空则跟随当前所在 Agent 软件目录（如 D:\WorkBuddy）" autocomplete="off" spellcheck="false">
+                <button id="agent-paths-save-defaults" type="submit">保存默认策略</button>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div>
+                <p class="settings-label">未指定数据目录策略</p>
+                <p class="settings-help">开启后，未单设数据目录时直接保存到该 Agent 安装目录内，不另建目录也不默认落 C 盘。</p>
+              </div>
+              <label class="review-mode-choice">
+                <input id="agent-prefer-install-dir" type="checkbox" checked>
+                <span>未单设数据目录时直接存入所在软件目录（如 D:\WorkBuddy）</span>
+              </label>
+            </div>
+          </form>
+
+          <form id="agent-paths-form" novalidate>
+            <div class="settings-row">
+              <label for="agent-path-id">Agent ID 与名称</label>
+              <div class="custom-grid-2">
+                <input id="agent-path-id" type="text" placeholder="如 workbuddy / antigravity / codex" autocomplete="off" spellcheck="false">
+                <input id="agent-path-name" type="text" placeholder="显示名称，如 WorkBuddy (WB)" autocomplete="off">
+              </div>
+            </div>
+            <div class="settings-row">
+              <label for="agent-path-install">安装与数据目录</label>
+              <div class="custom-grid-2">
+                <input id="agent-path-install" type="text" placeholder="安装目录，如 D:\WorkBuddy" autocomplete="off" spellcheck="false">
+                <input id="agent-path-data" type="text" placeholder="数据目录（留空则直接存入安装目录）" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <div class="settings-row review-save-row">
+              <div>
+                <p class="settings-label">保存 Agent 目录</p>
+                <p id="agent-paths-status" class="feedback review-status" role="status" hidden></p>
+              </div>
+              <div class="form-actions">
+                <button id="agent-path-save" class="primary" type="submit">添加／更新 Agent 目录</button>
+              </div>
+            </div>
+          </form>
+
+          <ul id="agent-paths-list" class="review-model-list" hidden></ul>
+          <p id="agent-paths-empty" class="empty empty-framed">正在读取 Agent 目录配置。</p>
+
+          <form id="agent-path-diagnose-form" novalidate>
+            <div class="settings-row">
+              <label for="agent-diag-component">安装前 C 盘与中文路径检查</label>
+              <div class="custom-grid-2">
+                <input id="agent-diag-component" type="text" placeholder="软件/环境名，如 python-venv / playwright / vcredist" autocomplete="off">
+                <input id="agent-diag-path" type="text" placeholder="目标路径（含中文/特殊符号也可检查），如 D:\用户数据\测试 (中文)" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <div class="settings-row review-save-row">
+              <label class="review-mode-choice">
+                <input id="agent-diag-system-only" type="checkbox">
+                <span>已知强依赖系统盘组件（强制允许 C 盘）</span>
+              </label>
+              <div class="form-actions">
+                <button id="agent-diag-run" type="submit">执行安装前判断</button>
+              </div>
+            </div>
+          </form>
+          <div id="agent-diag-result" class="agent-diag-box" hidden></div>
+        </section>
+
         <section class="settings" aria-labelledby="local-title">
           <div class="section-heading"><h2 id="local-title">本机目录</h2></div>
           <dl class="row-list panel">
-            <div class="details-row"><dt>编程综合体</dt><dd id="hub-root" class="identifier">—</dd></div>
+            <div class="details-row"><dt>任务路由</dt><dd id="hub-root" class="identifier">—</dd></div>
             <div class="details-row"><dt>运行状态</dt><dd id="state-dir" class="identifier">—</dd></div>
           </dl>
         </section>

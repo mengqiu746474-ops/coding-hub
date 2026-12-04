@@ -53,12 +53,17 @@ class ReviewSettingsTest(unittest.TestCase):
         router = review_settings.load_router()
         public_id = "team/task-model-version"
         rejected_id = "team/sk-a0000000000000000000000"
-        local = router.normalize_model_items([
+        live = router.normalize_model_items([
             {"id": name, "context_window": 256000, "supports_tools": True}
             for name in (public_id, rejected_id, "team/model-sk-abcdefghijkl")
         ], source="local")
-        with mock.patch.object(router, "load_catalog", return_value=local):
-            data = review_settings.document(self.root)
+        fake_settings = router.ApiSettings("gw", "http://127.0.0.1:1/v1", "responses")
+        with (
+            mock.patch.object(router, "load_api_settings", return_value=fake_settings),
+            mock.patch.object(router, "fetch_live_models", return_value=live),
+            mock.patch.object(router, "load_catalog", return_value={}),
+        ):
+            data = review_settings.refresh(self.root)
             self.assertEqual(data["models"], [{"id": public_id, "eligible": True}])
             cache = self.root / review_settings.CATALOG_FILE
             cache.write_text(json.dumps({
@@ -66,9 +71,9 @@ class ReviewSettingsTest(unittest.TestCase):
                     for name in (rejected_id, "team/model-sk-abcdefghijkl")],
             }), encoding="utf-8")
             data = review_settings.document(self.root)
-            self.assertEqual(data["catalog"]["source"], "local")
             self.assertEqual(data["catalog"]["error"], review_settings.CATALOG_ERROR)
-            self.assertEqual(data["models"], [{"id": public_id, "eligible": True}])
+            self.assertNotIn(rejected_id, json.dumps(data["models"]))
+            self.assertNotIn("team/model-sk-abcdefghijkl", json.dumps(data["models"]))
 
     def test_council_validation_defaults_and_dual_pool_preselection(self):
         router = review_settings.load_router()
@@ -138,6 +143,76 @@ class ReviewSettingsTest(unittest.TestCase):
         self.assertEqual(len(selected_ids), 3)
         pools = {s["pool"] for s in dual["selected"]}
         self.assertEqual(pools, {"custom", "local"})
+
+    def test_refresh_without_api_base_url_omits_stale_snapshot_and_shows_custom_plus_host_native(self):
+        router = review_settings.load_router()
+        import custom_models
+        custom_models.save_store(self.root, {
+            "schemaVersion": 1,
+            "providers": [{
+                "id": "prov_local_custom",
+                "name": "Custom",
+                "protocol": "openai",
+                "baseUrl": "http://127.0.0.1:53153/v1",
+                "enabled": True,
+                "models": ["custom-rev"],
+                "defaultContextWindow": 256000,
+                "defaultSupportsTools": True,
+            }],
+            "customModels": [],
+        })
+        stale_snapshot = router.normalize_model_items([
+            {"id": "stale-hy4-preview", "context_window": 256000, "supports_tools": True},
+        ], source="local")
+        with (
+            mock.patch.object(router, "load_api_settings", side_effect=router.RouterError("找不到 API base_url")),
+            mock.patch.object(router, "load_catalog", return_value=stale_snapshot),
+        ):
+            refreshed = review_settings.refresh(self.root)
+        self.assertEqual(refreshed["catalog"]["source"], "custom")
+        self.assertNotIn("error", refreshed["catalog"])
+        ids = [m["id"] for m in refreshed["models"]]
+        self.assertNotIn("stale-hy4-preview", ids)
+        self.assertIn("custom-rev", ids)
+        for nid in (
+            "host-native/gemini-4-hydrogen",
+            "host-native/gemini-4-neon",
+            "host-native/gemini-4-carbon",
+            "host-native/orchestrator",
+            "host-native/claude-opus-5.5",
+            "host-native/claude-sonnet-5.5",
+        ):
+            self.assertIn(nid, ids)
+            row = next(m for m in refreshed["models"] if m["id"] == nid)
+            self.assertTrue(row["eligible"])
+        hydro_row = next(m for m in refreshed["models"] if m["id"] == "host-native/gemini-4-hydrogen")
+        self.assertIn("Gemini 4 Hydrogen", hydro_row.get("displayName", ""))
+
+    def test_cached_catalog_prunes_deleted_custom_models_immediately(self):
+        import custom_models
+
+        router = review_settings.load_router()
+        custom_models.save_store(self.root, {
+            "schemaVersion": 1,
+            "providers": [{
+                "id": "prov_temp",
+                "name": "Temp",
+                "protocol": "openai",
+                "baseUrl": "http://127.0.0.1:53153/v1",
+                "enabled": True,
+                "models": ["model-to-remove"],
+                "defaultContextWindow": 256000,
+                "defaultSupportsTools": True,
+            }],
+            "customModels": [],
+        })
+        with mock.patch.object(router, "load_api_settings", side_effect=router.RouterError("no gw")):
+            review_settings.refresh(self.root)
+            doc_before = review_settings.document(self.root)
+            self.assertIn("model-to-remove", [m["id"] for m in doc_before["models"]])
+            custom_models.save_store(self.root, custom_models.default_store())
+            doc_after = review_settings.document(self.root)
+            self.assertNotIn("model-to-remove", [m["id"] for m in doc_after["models"]])
 
 
 if __name__ == "__main__":

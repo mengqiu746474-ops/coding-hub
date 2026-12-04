@@ -829,6 +829,32 @@ const component = {
         self.assertFalse(self.cc._loopback("10.0.0.1"))
         self.assertTrue(self.cc._loopback("127.0.0.1"))
 
+    def test_snapshot_includes_sanitized_quota_summary(self):
+        import time
+
+        pt_dir = self.state / "pt-quota"
+        pt_dir.mkdir()
+        now_ms = int(time.time() * 1000)
+        (pt_dir / "quota-samples.json").write_text(
+            json.dumps([{
+                "id": "owner@secret-domain.invalid::gemini-5h",
+                "resetTimeMs": now_ms + 3_600_000,
+                "active": True,
+                "lastAt": now_ms - 1000,
+                "checkpoints": [{"fraction": 0.18}],
+            }]),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"AGY_POWERTOOLS_DATA_DIR": str(pt_dir)}):
+            status, body, _ = self.get("/api/snapshot")
+        self.assertEqual(status, 200)
+        self.assertNotIn("secret-domain.invalid", body)
+        self.assertNotIn("@", body)
+        parsed = json.loads(body)
+        self.assertIn("quotaSummary", parsed)
+        self.assertEqual(parsed["quotaSummary"]["hostNative"]["groups"]["gemini"]["fiveHour"]["pct"], 18)
+        self.assertEqual(parsed["quotaSummary"]["hostNative"]["groups"]["gemini"]["displayTone"], "warning")
+
 
 if __name__ == "__main__":
     unittest.main()
