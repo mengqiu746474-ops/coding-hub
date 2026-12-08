@@ -6,7 +6,7 @@
   "cjkFontScale": "95",
   "modules": {
     "antiClaudeEnabled": true,
-    "i18n": false,
+    "i18n": true,
     "metrics": true,
     "composerWaxSeal": false,
     "deadlockHealer": true,
