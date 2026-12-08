@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "node",
+      "args": ["--no-warnings", "${PLUGIN_ROOT}/server/index.mjs", "--data_dir=${PLUGIN_DATA}"]
+    }
+  }
+}

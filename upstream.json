@@ -1,0 +1,172 @@
+{
+  "schema": 2,
+  "updatedAt": "2026-12-07",
+  "principle": "Selective adoption only: inspect breaking host/credential changes first, surface useful/fun ideas for user approval, never copy-paste wholesale or import GPL-3.0 code.",
+  "upstreams": {
+    "antiClaude": {
+      "repo": "hongqi7/Anti-Claude",
+      "role": "host-runtime",
+      "license": "MIT",
+      "absorptionPolicy": "compat-first-selective",
+      "adoptionBoundary": "仅追踪 user/extensions 加载钩子、getUsageSummary/translateText 等扩展契约变化，不打包反编译核心逻辑。",
+      "baselineTag": "v3.1.20",
+      "baselineCommit": "1e93010",
+      "watchedPaths": [
+        "core/daemon.mjs",
+        "core/runtime.js",
+        "core/preload.js",
+        "user/custom.js",
+        "user/custom.css"
+      ],
+      "excludedPaths": [
+        "README",
+        "docs/",
+        "screenshots/",
+        ".github/"
+      ],
+      "requiredDaemonCapabilities": [
+        "listUserExtensionFiles",
+        "getUsageSummary",
+        "translateText"
+      ]
+    },
+    "agyPowertools": {
+      "repo": "WhiteBr1ck/agy-powertools",
+      "role": "feature-reference",
+      "license": "MIT",
+      "absorptionPolicy": "selective-feature-ideas",
+      "adoptionBoundary": "关注 Antigravity 凭据库路径变动与有趣轻量小工具/视觉创意；不照搬全盘重写与闭环强耦合逻辑。",
+      "baselineTag": "v2.20.0-beta.19",
+      "baselineCommit": "96f7b06",
+      "watchedPaths": [
+        "lib/credential-vault.mjs",
+        "extensions/",
+        "scripts/",
+        "CHANGELOG.md"
+      ],
+      "excludedPaths": [
+        "dist/",
+        "media/",
+        "assets/",
+        ".github/"
+      ]
+    },
+    "obsidianPrism": {
+      "repo": "RMvdesi/obsidian-prism",
+      "role": "inspiration-only",
+      "license": "GPL-3.0",
+      "absorptionPolicy": "inspiration-only-no-code",
+      "adoptionBoundary": "Clean-Room 红线：仅提取排版/动效交互思路供用户选择，严禁复制或移植任何 GPL-3.0 源码。",
+      "baselineTag": "v1.0.9-beta.6",
+      "baselineCommit": "6af059a",
+      "watchedPaths": [
+        "CHANGELOG.md",
+        "README.md"
+      ],
+      "excludedPaths": [
+        "src/",
+        "manifest.json",
+        "styles.css"
+      ]
+    },
+    "agySwitch": {
+      "repo": "anglee0323/agy-switch",
+      "role": "ecosystem-watch",
+      "license": "MIT",
+      "absorptionPolicy": "ecosystem-signal-only",
+      "adoptionBoundary": "仅观察 Antigravity 凭据目标名/OAuth 格式突变等底层信号，不引入外部 Electron/桌面重依赖。",
+      "baselineTag": "v4.10.20",
+      "baselineCommit": "e290af1",
+      "watchedPaths": [
+        "src/main/",
+        "electron/",
+        "CHANGELOG.md"
+      ],
+      "excludedPaths": [
+        "public/",
+        "dist/",
+        "assets/"
+      ]
+    },
+    "windowsMcp": {
+      "repo": "CursorTouch/Windows-MCP",
+      "role": "cua-reference",
+      "license": "MIT",
+      "absorptionPolicy": "clean-room-cua-patterns",
+      "adoptionBoundary": "Clean-Room 参考 UIA 无障碍树压缩、control_overlay 边缘指示胶囊与 control_consent 显式授权机制；严禁引入外部二进制或开启遥测，外部兼容连接须强制 ANONYMIZED_TELEMETRY=false 并排除 Shell/Registry/FileSystem/Process。",
+      "baselineTag": "v0.9.1",
+      "baselineCommit": "2c1c2ac",
+      "watchedPaths": [
+        "src/",
+        "manifest.json",
+        "server.json"
+      ],
+      "excludedPaths": [
+        "assets/",
+        ".github/",
+        "uv.lock",
+        "README.md"
+      ]
+    },
+    "playwrightMcp": {
+      "repo": "microsoft/playwright-mcp",
+      "role": "browser-cua-reference",
+      "license": "Apache-2.0",
+      "absorptionPolicy": "clean-room-browser-protocol",
+      "adoptionBoundary": "关注 --extension 浏览器扩展桥协议与无障碍快照压缩策略；不捆绑重型浏览器驱动，若复用 Apache-2.0 代码片段须同步登记 THIRD_PARTY_NOTICES.md。",
+      "baselineTag": "v0.0.86",
+      "baselineCommit": "1c32920",
+      "watchedPaths": [
+        "src/",
+        "cli.js",
+        "index.js",
+        "server.json"
+      ],
+      "excludedPaths": [
+        ".azure-pipelines/",
+        ".github/",
+        "tests/",
+        "Dockerfile"
+      ]
+    },
+    "macCodexCua": {
+      "repo": "Cassius-stack/antigravity-codex-computer-control",
+      "role": "feature-reference",
+      "license": "MIT",
+      "absorptionPolicy": "clean-room-safety-diff-only",
+      "adoptionBoundary": "仅以 Clean-Room 方式参考 safety-policy 安全拦截与动作前后增量 diff 设计思路；严禁引入 bin/ 或 native/ 下的任何预编译二进制。",
+      "baselineTag": "",
+      "baselineCommit": "39dae07",
+      "watchedPaths": [
+        "src/",
+        "extension/",
+        "plugin/"
+      ],
+      "excludedPaths": [
+        "bin/",
+        "native/",
+        "install.sh",
+        "uninstall.sh"
+      ]
+    },
+    "agyMonitor": {
+      "repo": "infinitex233/AGY-Monitor",
+      "role": "inspiration-only",
+      "license": "GPL-3.0",
+      "absorptionPolicy": "inspiration-only-no-code",
+      "adoptionBoundary": "Clean-Room 红线：仅参考公开遥测指标维度与图表交互创意供用户选择，严禁读取、复制或移植任何 GPL-3.0 源码。",
+      "baselineTag": "v1.2.10",
+      "baselineCommit": "dd2e81d",
+      "watchedPaths": [
+        "README.md",
+        "README.zh-CN.md",
+        "CHANGELOG.md"
+      ],
+      "excludedPaths": [
+        "sidecars/",
+        "pricing-catalog.json",
+        "assets/"
+      ]
+    }
+  }
+}

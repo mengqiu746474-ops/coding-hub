@@ -1,0 +1,76 @@
+{
+  "workbench": "综合工作台 (Integrated Workbench)",
+  "notice": "本综合工作台基于以下开源项目与本地集成构建，保留原作者版权与开源协议声明。",
+  "sources": [
+    {
+      "name": "anti-claude-prism-suite",
+      "author": "wushuai0802",
+      "license": "MIT",
+      "repo": "https://github.com/wushuai0802/anti-claude-prism-suite",
+      "role": "综合工作台底座、棱镜前端扩展、模型中枢、多账号接力、监控统计与 CUA 桥接"
+    },
+    {
+      "name": "Anti-Claude",
+      "author": "hongqi7",
+      "license": "MIT",
+      "repo": "https://github.com/hongqi7/Anti-Claude",
+      "role": "内置 v3.1.20 运行时内核与桌面增强底座"
+    },
+    {
+      "name": "coding-hub (任务路由)",
+      "author": "mengqiu746474-ops",
+      "license": "MIT",
+      "repo": "https://github.com/mengqiu746474-ops/coding-hub",
+      "role": "任务路由控制台、角色分池、审查与多模型团队调度"
+    },
+    {
+      "name": "agy-powertools",
+      "author": "WhiteBr1ck",
+      "license": "MIT",
+      "repo": "https://github.com/WhiteBr1ck/agy-powertools",
+      "role": "界面增量词条与防误报启动器参考"
+    },
+    {
+      "name": "agy-switch",
+      "author": "anglee0323",
+      "license": "MIT",
+      "repo": "https://github.com/anglee0323/agy-switch",
+      "role": "凭据格式与多账号生态参考"
+    },
+    {
+      "name": "Windows-MCP",
+      "author": "CursorTouch",
+      "license": "MIT",
+      "repo": "https://github.com/CursorTouch/Windows-MCP",
+      "role": "Clean-Room 无障碍树压缩与显式授权思路参考"
+    },
+    {
+      "name": "playwright-mcp",
+      "author": "microsoft",
+      "license": "Apache-2.0",
+      "repo": "https://github.com/microsoft/playwright-mcp",
+      "role": "浏览器扩展桥协议与快照压缩策略参考"
+    },
+    {
+      "name": "antigravity-codex-computer-control",
+      "author": "Cassius-stack",
+      "license": "MIT",
+      "repo": "https://github.com/Cassius-stack/antigravity-codex-computer-control",
+      "role": "安全策略拦截与动作增量 diff 思路参考"
+    },
+    {
+      "name": "obsidian-prism",
+      "author": "RMvdesi",
+      "license": "GPL-3.0",
+      "repo": "https://github.com/RMvdesi/obsidian-prism",
+      "role": "Clean-Room 仅排版与动效灵感参考（零源码接触）"
+    },
+    {
+      "name": "AGY-Monitor",
+      "author": "infinitex233",
+      "license": "GPL-3.0",
+      "repo": "https://github.com/infinitex233/AGY-Monitor",
+      "role": "Clean-Room 仅遥测指标与看板交互灵感参考（零源码接触）"
+    }
+  ]
+}
