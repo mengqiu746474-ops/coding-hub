@@ -42,6 +42,8 @@ class ControlCenterTest(unittest.TestCase):
         )
         self.enterContext(mock.patch.dict(os.environ, CODING_HUB_STATE_DIR=str(self.state / "state"), CODEX_HOME=str(self.state / "codex-home")))
         self.cc = load_control_center()
+        self.cc._invalidate_snapshot_quota_cache()
+        self.cc._LIVE_HOST_LAST_ATTEMPT.clear()
         self.token = "test-token-123"
         self.server = self.cc.HubServer(("127.0.0.1", 0), self.token)
         self.port = self.server.server_address[1]
@@ -854,6 +856,130 @@ const component = {
         self.assertIn("quotaSummary", parsed)
         self.assertEqual(parsed["quotaSummary"]["hostNative"]["groups"]["gemini"]["fiveHour"]["pct"], 18)
         self.assertEqual(parsed["quotaSummary"]["hostNative"]["groups"]["gemini"]["displayTone"], "warning")
+
+    def test_live_host_refresh_on_demand_and_fresh_query(self):
+        called = []
+
+        class FakeBridge:
+            @staticmethod
+            def write_once(root):
+                called.append(Path(root))
+                from datetime import datetime, timezone
+                self.cc.write_snapshot(
+                    root,
+                    {
+                        "harness": "antigravity",
+                        "availability": "ready",
+                        "projects": [{"id": "ag-live", "name": "Live AG", "path": str(self.state)}],
+                        "threads": [{"id": "t-live", "projectId": "ag-live", "title": "On-Demand", "status": "working"}],
+                    },
+                    now=datetime.now(timezone.utc),
+                )
+
+        srv = self.cc.HubServer(("127.0.0.1", 0), "tok-live", live_host_refresh=True)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with mock.patch.object(self.cc, "_antigravity_bridge", return_value=FakeBridge):
+            with urlopen(f"http://127.0.0.1:{port}/api/snapshot?fresh=1", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(len(called), 1)
+        self.assertTrue(any(p.get("name") == "Live AG" for p in data["projectTree"]))
+
+    def test_custom_provider_secret_endpoint_stores_encrypted_key_and_deletes(self):
+        auth_headers = {"X-Coding-Hub-Token": self.token}
+        state_root = self.state / "state"
+        st, body = self.post("/api/custom-models", {
+            "schemaVersion": 1,
+            "splitPolicy": {"includeHostNative": True, "defaultPool": "auto", "rolePools": {}},
+            "providers": [{
+                "id": "vault-http",
+                "name": "Vault HTTP",
+                "source": "manual",
+                "protocol": "openai",
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                "enabled": True,
+                "models": ["gpt-6.1-sol"],
+            }],
+            "customModels": [],
+        }, headers=auth_headers)
+        self.assertEqual(st, 200, body)
+
+        # Unauthenticated POST must be rejected.
+        st_unauth, _ = self.post("/api/custom-models/provider-secret", {
+            "providerId": "vault-http",
+            "apiKey": "sk-unauth",
+        })
+        self.assertEqual(st_unauth, 403)
+
+        st, body = self.post("/api/custom-models/provider-secret", {
+            "providerId": "vault-http",
+            "apiKey": "sk-http-vault-9999",
+        }, headers=auth_headers)
+        self.assertEqual(st, 200, body)
+        self.assertNotIn("sk-http-vault-9999", body)
+        doc = json.loads(body)
+        self.assertEqual(doc["secretAction"], "saved")
+        self.assertTrue(doc["store"]["providers"][0]["hasLocalSecret"])
+        self.assertTrue(doc["store"]["providers"][0]["hasApiKey"])
+
+        raw_store = (state_root / "custom-models.json").read_text(encoding="utf-8")
+        raw_secrets = (state_root / "custom-provider-secrets.json").read_text(encoding="utf-8")
+        self.assertNotIn("sk-http-vault-9999", raw_store)
+        self.assertNotIn("sk-http-vault-9999", raw_secrets)
+
+        st, body = self.post("/api/custom-models/provider-secret", {
+            "providerId": "vault-http",
+            "action": "delete",
+            "apiKey": "",
+        }, headers=auth_headers)
+        self.assertEqual(st, 200, body)
+        doc_del = json.loads(body)
+        self.assertEqual(doc_del["secretAction"], "deleted")
+        self.assertFalse(doc_del["store"]["providers"][0]["hasLocalSecret"])
+        self.assertFalse((state_root / "custom-provider-secrets.json").exists())
+
+    def test_snapshot_surfaces_recent_completed_api_agents_without_counting_active(self):
+        project_dir = self.state / "proj-recent"
+        project_dir.mkdir()
+        runtime = self.cc.team_runtime() if hasattr(self.cc, "team_runtime") else None
+        del runtime
+        import team_runtime
+        with team_runtime.activity(
+            source="api",
+            agent_id="api_done_1",
+            model="api::deepseek-v4.1-flash",
+            actualModel="deepseek-v4.1-flash",
+            role="fast_worker",
+            project=project_dir,
+            task_id="api_done_1",
+            selectionLabel="自动",
+        ):
+            pass
+        status, body, _ = self.get("/api/snapshot")
+        self.assertEqual(status, 200)
+        snap = json.loads(body)
+        self.assertEqual(snap["counts"]["active"], 0)
+        self.assertEqual(snap["agents"], [])
+        self.assertTrue(any(
+            a.get("agentId") == "api_done_1"
+            and a.get("actualModel") == "deepseek-v4.1-flash"
+            and a.get("status") == "succeeded"
+            for a in snap.get("recentCompletedAgents", [])
+        ))
+        self.assertTrue(any(
+            a.get("agentId") == "api_done_1"
+            and a.get("actualModel") == "deepseek-v4.1-flash"
+            and a.get("status") == "succeeded"
+            for proj in snap.get("projectTree", [])
+            if str(project_dir).casefold() in (proj.get("path") or "").casefold()
+            for chat in proj.get("chats", [])
+            for a in chat.get("agents", [])
+        ))
 
 
 if __name__ == "__main__":

@@ -271,6 +271,60 @@ class AntigravityHostBridgeTest(unittest.TestCase):
         self.assertEqual(agent_doc["step"], 4)
         self.assertEqual(agent_doc["maxSteps"], 10)
 
+    def test_write_once_resolves_repo_scripts_without_env_or_hub_location(self):
+        env_clean = {k: v for k, v in os.environ.items() if k != "CODING_HUB_ROOT"}
+        with patch.dict(os.environ, env_clean, clear=True):
+            record = bridge.write_once(self.state, self.cfg)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["harness"], "antigravity")
+        self.assertTrue((self.state / "host-snapshots" / "antigravity.json").is_file())
+
+    def test_conversation_summaries_provide_titles_long_running_models_and_native_subagents(self):
+        ag_dir = self.root / "antigravity"
+        ag_dir.mkdir(exist_ok=True)
+        now_iso = datetime.fromtimestamp(self.now - 25, UTC).isoformat()
+        with contextlib.closing(sqlite3.connect(ag_dir / "conversation_summaries.db")) as db:
+            with db:
+                db.execute(
+                    """CREATE TABLE conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT,
+                        workspace_uris TEXT, status TEXT, project_id TEXT,
+                        agent_name TEXT, parent_conversation_id TEXT,
+                        not_fully_idle INTEGER, killed INTEGER, last_modified_time TEXT
+                    )"""
+                )
+                db.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("main-conv", "游先锋压缩工作台", "SECRET-PREVIEW-NEVER-LEAK", "[]",
+                     "CASCADE_RUN_STATUS_RUNNING", "P", "", "", 1, 0, now_iso),
+                )
+                db.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("sub-conv", "", "SECRET-SUB-PREVIEW", "[]",
+                     "CASCADE_RUN_STATUS_RUNNING", "P", "coding_reviewer", "main-conv", 1, 0, now_iso),
+                )
+        # Hook fired >12s ago (30s ago) when tool started; conversation_summaries keeps both live.
+        self.hooks([
+            ("main-conv", "working", "gemini-4-hydrogen-high", self.cwd, self.now - 30),
+            ("sub-conv", "working", "claude-sonnet-5.5", self.cwd, self.now - 28),
+        ])
+        with patch.object(bridge, "_antigravity_running", return_value=(True, True)):
+            payload = self.snapshot()
+        self.assertNotIn("SECRET-PREVIEW-NEVER-LEAK", json.dumps(payload))
+        by_id = {t["id"]: t for t in payload["threads"]}
+        self.assertEqual(by_id["main-conv"]["title"], "游先锋压缩工作台")
+        self.assertEqual(by_id["main-conv"]["status"], "working")
+        self.assertEqual(by_id["main-conv"]["model"], "gemini-4-hydrogen-high")
+        self.assertEqual(by_id["sub-conv"]["parentThreadId"], "main-conv")
+        self.assertEqual(by_id["sub-conv"]["role"], "coding_reviewer")
+        self.assertEqual(by_id["sub-conv"]["model"], "claude-sonnet-5.5")
+
+        merged = self.publish(payload)
+        chat = next(c for p in merged["projectTree"] for c in p["chats"] if c["sessionId"] == "main-conv")
+        self.assertEqual(chat["title"], "游先锋压缩工作台")
+        self.assertEqual(chat["agents"][0]["agentId"], "sub-conv")
+        self.assertEqual(chat["agents"][0]["model"], "claude-sonnet-5.5")
+
 
 if __name__ == "__main__":
     unittest.main()

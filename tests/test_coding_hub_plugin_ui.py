@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import subprocess
@@ -133,6 +134,7 @@ class CodingHubPluginUiAndMcpTest(unittest.TestCase):
             {
                 "coding_hub_custom_models_status",
                 "coding_hub_route",
+                "coding_hub_execute",
                 "coding_hub_sync_powertools",
                 "coding_hub_set_split_policy",
                 "coding_hub_upsert_provider",
@@ -242,6 +244,137 @@ try {
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def test_mcp_execute_dispatches_routed_custom_model_with_local_vault(self):
+        class OpenAIMockHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer sk-mcp-exec-9876":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == "/v1/models":
+                    raw = json.dumps({"data": [{"id": "deepseek-v4.1-flash", "context_window": 128000}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer sk-mcp-exec-9876":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == "/v1/chat/completions":
+                    length = int(self.headers.get("Content-Length") or "0")
+                    req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    raw = json.dumps({
+                        "model": req_body.get("model"),
+                        "choices": [{"message": {"content": "MCP_EXEC_OK"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), OpenAIMockHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        proj_dir = self.root / "external_project"
+        proj_dir.mkdir()
+        custom_models.save_store(self.state, {
+            "schemaVersion": 1,
+            "splitPolicy": {"includeHostNative": True, "defaultPool": "custom", "rolePools": {}},
+            "providers": [{
+                "id": "api-mcp",
+                "name": "MCP Vault API",
+                "source": "manual",
+                "protocol": "openai",
+                "baseUrl": f"http://127.0.0.1:{port}/v1",
+                "enabled": True,
+                "models": ["deepseek-v4.1-flash"],
+            }],
+            "customModels": [],
+        })
+        self.assertTrue(custom_models.save_provider_secret(self.state, "api-mcp", "sk-mcp-exec-9876"))
+
+        mcp_script = (PLUGIN_ROOT / "scripts" / "coding-hub-mcp.mjs").resolve()
+        env = os.environ.copy()
+        env["CODING_HUB_ROOT"] = str(ROOT)
+        env["CODING_HUB_PYTHON"] = sys.executable
+        env["CODING_HUB_STATE_DIR"] = str(self.state)
+        env["HOME"] = str(self.root / "isolated_home")
+        env["USERPROFILE"] = str(self.root / "isolated_home")
+
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "coding_hub_execute",
+                    "arguments": {
+                        "role": "fast_worker",
+                        "prompt": "Reply with MCP_EXEC_OK.",
+                        "project": str(proj_dir),
+                        "taskId": "mcp_test_exec_1",
+                        "pool": "custom",
+                        "maxOutputTokens": 64,
+                        "timeout": 15,
+                    },
+                },
+            },
+        ]
+        proc = subprocess.run(
+            ["node", str(mcp_script)],
+            input="\n".join(json.dumps(r) for r in requests) + "\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("sk-mcp-exec-9876", proc.stdout)
+        responses = {m["id"]: m for m in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+        res = responses[2]["result"]
+        self.assertFalse(res["isError"], res)
+        payload = res["structuredContent"]
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertEqual(payload["selected"]["upstreamModel"], "deepseek-v4.1-flash")
+        self.assertEqual(payload["text"], "MCP_EXEC_OK")
+
+        sys_temp = self.root / "system-temp"
+        sys_temp.mkdir()
+        import team_runtime
+        with mock.patch.dict(os.environ, env), mock.patch.object(tempfile, "gettempdir", return_value=str(sys_temp)):
+            snap = team_runtime.snapshot()
+        self.assertEqual(snap["counts"]["active"], 0)
+        self.assertTrue(any(
+            item.get("agentId") == "mcp_test_exec_1"
+            and item.get("source") == "api"
+            and item.get("actualModel") == "deepseek-v4.1-flash"
+            and item.get("endedAt")
+            for item in snap.get("recentCompletedAgents", [])
+        ), snap.get("recentCompletedAgents"))
 
 
 if __name__ == "__main__":

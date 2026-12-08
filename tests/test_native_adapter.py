@@ -195,8 +195,12 @@ class NativeAdapterTest(unittest.TestCase):
             state = root / 'state'
             codex_home = root / 'codex'
             codex_home.mkdir()
+            isolated_home = root / 'home'
+            isolated_home.mkdir()
             environment = {
                 **os.environ,
+                'HOME': str(isolated_home),
+                'USERPROFILE': str(isolated_home),
                 'CODING_HUB_ROOT': str(repository),
                 'CODING_HUB_STATE_DIR': str(state),
                 'CODEX_HOME': str(codex_home),

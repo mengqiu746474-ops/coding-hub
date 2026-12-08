@@ -428,12 +428,15 @@ class RouterInvoker:
                     wire_api="responses",
                 )
             stage = "读取本地模型目录"
-            try:
-                local = router.load_catalog(router.find_default_catalog())
-            except router_err:
-                if not has_custom:
-                    raise
+            if settings.provider == "custom-only":
                 local = {}
+            else:
+                try:
+                    local = router.load_catalog(router.find_default_catalog())
+                except router_err:
+                    if not has_custom:
+                        raise
+                    local = {}
             stage = "获取实时模型目录"
             live = None
             if settings.provider != "custom-only":
@@ -443,7 +446,7 @@ class RouterInvoker:
                     if not has_custom:
                         raise
                     live = None
-            models = router.merge_model_metadata(local, live)
+            models = router.merge_model_metadata({} if settings.provider == "custom-only" else local, live)
             custom_providers, alias_to_key = {}, {}
             if has_custom:
                 merged_custom = router.merge_custom_and_native_models(
@@ -454,8 +457,21 @@ class RouterInvoker:
             stage = "加载路由策略和健康状态"
             policy = router.load_policy(Path(__file__).parents[1] / "assets" / "agentteams-routing.json")
             inspect_path(health_path)
+            loaded_health = router.load_health_state(health_path)
+            if not health_path.is_file():
+                shared_health_file = runtime_root / "router-health.json"
+                if shared_health_file.is_file():
+                    try:
+                        shared_health = json.loads(shared_health_file.read_text(encoding="utf-8"))
+                        if isinstance(shared_health, dict):
+                            for prov_key, prov_entry in (shared_health.get("providers") or {}).items():
+                                for m_key, m_entry in ((prov_entry or {}).get("models") or {}).items():
+                                    if isinstance(m_entry, dict) and m_entry.get("state") == "incompatible":
+                                        router.set_model_health(loaded_health, prov_key, m_key, dict(m_entry))
+                    except Exception:
+                        pass
             self.session = (
-                policy, settings, models, router.load_health_state(health_path),
+                policy, settings, models, loaded_health,
                 custom_store, custom_providers, alias_to_key,
             )
         except api_err as exc:
@@ -585,6 +601,22 @@ class RouterInvoker:
             alias_to_key=alias_to_key,
             strict_requested=bool(task.get("strictRequested")),
         )
+        # Persist hard model-level incompatibilities (HTTP 400) across tasks cleanly.
+        try:
+            shared_health_file = load_extension("runtime").state_dir() / "router-health.json"
+            incompat = [
+                (pk, mk, me)
+                for pk, pe in (health.get("providers") or {}).items()
+                for mk, me in ((pe or {}).get("models") or {}).items()
+                if isinstance(me, dict) and me.get("state") == "incompatible"
+            ]
+            if incompat:
+                shared_health = router.load_health_state(shared_health_file)
+                for pk, mk, me in incompat:
+                    router.set_model_health(shared_health, pk, mk, dict(me))
+                router.save_health_state(shared_health_file, shared_health)
+        except Exception:
+            pass
         if isinstance(result, dict) and result.get("status") == "succeeded":
             sel = result.get("selected") or {}
             used_pool = sel.get("pool") or (

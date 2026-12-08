@@ -127,14 +127,13 @@ async function ephemeralPort() {
   return port;
 }
 
-function checkSnapshot(port, token, timeout) {
+function checkHealthz(port, timeout) {
   return new Promise(resolve => {
-    const req = http.get({ host: loopback, port, path: '/api/snapshot', agent: false,
-      headers: { 'X-Coding-Hub-Token': token } }, res => {
+    const req = http.get({ host: loopback, port, path: '/healthz', agent: false }, res => {
       resolve(res.statusCode === 200);
       res.destroy();
     });
-    const timer = setTimeout(() => req.destroy(), timeout);
+    const timer = setTimeout(() => req.destroy(), Math.max(200, timeout));
     req.on('error', () => resolve(false));
     req.on('close', () => clearTimeout(timer));
   });
@@ -240,7 +239,12 @@ async function main() {
     python.command,
     [...python.args, '-B', path.join(hubRoot, controller), '--host', loopback, '--port', String(backendPort), '--no-publish-location'],
     {
-      env: { ...process.env, CODING_HUB_TOKEN: backendToken, PYTHONIOENCODING: 'utf-8' },
+      env: {
+        ...process.env,
+        CODING_HUB_TOKEN: backendToken,
+        CODING_HUB_LIVE_HOST_REFRESH: '1',
+        PYTHONIOENCODING: 'utf-8',
+      },
       cwd: hubRoot, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     },
   );
@@ -276,17 +280,17 @@ async function main() {
   backendProc.on('error', err => fail(`Python process error: ${err.message}`));
   backendProc.once('exit', (code, signal) => fail(`Backend exited (${signal ?? code})`));
   try {
-    const deadline = performance.now() + 10000;
+    const deadline = performance.now() + 15000;
     let ready = false;
     while (!stopping && performance.now() < deadline) {
-      if (await checkSnapshot(backendPort, backendToken, Math.min(500, deadline - performance.now()))) {
+      if (await checkHealthz(backendPort, Math.min(1500, deadline - performance.now()))) {
         ready = true;
         break;
       }
       await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(0, deadline - performance.now()))));
     }
     if (stopping) return;
-    if (!ready) throw new Error('Backend did not become ready within 10 seconds');
+    if (!ready) throw new Error('Backend did not become ready within 15 seconds');
     server = createProxy(backendPort, backendToken, (process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '').trim(), preload);
     await listen(server, publicPort);
     console.log(`[coding-hub-sidecar] listening on ${loopback}:${server.address().port}`);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import review_settings
 
 
 STORE_FILE = "custom-models.json"
+SECRETS_FILE = "custom-provider-secrets.json"
 SUPPORTED_PROTOCOLS = ("openai", "openai-responses", "anthropic", "gemini")
 POOL_CHOICES = ("auto", "custom", "local", "local-gateway", "host-native")
 KNOWN_ROLES = (
@@ -39,6 +41,8 @@ PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_STORE_BYTES = 1024 * 1024
+MAX_SECRETS_BYTES = 256 * 1024
+MAX_SECRET_LEN = 4096
 MAX_PROVIDERS = 50
 MAX_MODELS_PER_PROVIDER = 500
 MAX_CUSTOM_MODELS = 200
@@ -459,9 +463,249 @@ def read_store(root: Path) -> tuple[dict[str, Any], str | None]:
         return default_store(), "自定义模型配置无效或不可读，已回退默认配置。"
 
 
+def _win_dpapi_transform(data: bytes, *, protect: bool) -> bytes:
+    """Encrypt or decrypt bytes via Windows user-scoped DPAPI without external deps."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    if protect:
+        fn.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+    else:
+        fn.argtypes = [
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.POINTER(_DataBlob),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_DataBlob),
+        ]
+    fn.restype = wintypes.BOOL
+
+    raw_len = len(data)
+    in_buf = (ctypes.c_ubyte * max(1, raw_len))()
+    if raw_len:
+        ctypes.memmove(in_buf, data, raw_len)
+    in_blob = _DataBlob(cbData=raw_len, pbData=in_buf)
+    out_blob = _DataBlob()
+    flags = wintypes.DWORD(0x1)  # CRYPTPROTECT_UI_FORBIDDEN
+
+    if protect:
+        ok = fn(ctypes.byref(in_blob), "coding-hub-custom-provider", None, None, None, flags, ctypes.byref(out_blob))
+    else:
+        ok = fn(ctypes.byref(in_blob), None, None, None, None, flags, ctypes.byref(out_blob))
+    if not ok:
+        raise ValueError("Windows DPAPI 加解密失败")
+    try:
+        if not out_blob.pbData or out_blob.cbData <= 0:
+            return b""
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, ctypes.c_void_p))
+
+
+def _protect_secret(secret: str) -> str:
+    raw = secret.encode("utf-8")
+    if os.name == "nt":
+        protected = _win_dpapi_transform(raw, protect=True)
+        return "dpapi:" + base64.b64encode(protected).decode("ascii")
+    return "posix0600:" + base64.b64encode(raw).decode("ascii")
+
+
+def _unprotect_secret(encoded: str) -> str | None:
+    if not isinstance(encoded, str) or not encoded:
+        return None
+    try:
+        if encoded.startswith("dpapi:"):
+            if os.name != "nt":
+                return None
+            blob = base64.b64decode(encoded.removeprefix("dpapi:"), validate=True)
+            plain = _win_dpapi_transform(blob, protect=False).decode("utf-8")
+            return plain.strip() or None
+        if encoded.startswith("posix0600:"):
+            blob = base64.b64decode(encoded.removeprefix("posix0600:"), validate=True)
+            plain = blob.decode("utf-8")
+            return plain.strip() or None
+    except (ValueError, UnicodeDecodeError, OSError):
+        return None
+    return None
+
+
+def _secret_storage_info() -> dict[str, str]:
+    if os.name == "nt":
+        return {
+            "backend": "windows-dpapi",
+            "label": "Windows DPAPI 当前用户加密（独立凭据文件，不入仓库与 custom-models.json）",
+        }
+    return {
+        "backend": "posix-0600",
+        "label": "独立 0600 仅当前用户可读凭据文件（不入仓库与 custom-models.json）",
+    }
+
+
+def _read_secrets_map(root: Path | None) -> dict[str, str]:
+    if root is None:
+        return {}
+    path = root / SECRETS_FILE
+    try:
+        if path.is_symlink():
+            return {}
+        with path.open("rb") as stream:
+            data = stream.read(MAX_SECRETS_BYTES + 1)
+        if len(data) > MAX_SECRETS_BYTES:
+            return {}
+        parsed = json.loads(data.decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return {}
+    raw_secrets = parsed.get("secrets") if isinstance(parsed, dict) else None
+    if not isinstance(raw_secrets, dict):
+        return {}
+    clean: dict[str, str] = {}
+    for key, val in raw_secrets.items():
+        if isinstance(key, str) and PROVIDER_ID_RE.fullmatch(key.strip()) and isinstance(val, str) and val:
+            clean[key.strip()] = val
+    return clean
+
+
+def _write_secrets_map(root: Path, secrets_map: dict[str, str]) -> None:
+    target = root / SECRETS_FILE
+    if target.is_symlink():
+        raise ValueError("凭据文件不允许为符号链接")
+    if not secrets_map:
+        if target.exists():
+            target.unlink(missing_ok=True)
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"schemaVersion": 1, "secrets": secrets_map}, ensure_ascii=False, indent=2) + "\n"
+    raw = payload.encode("utf-8")
+    if len(raw) > MAX_SECRETS_BYTES:
+        raise ValueError("加密凭据文件超过大小限制")
+    tmp = root / f".{SECRETS_FILE}.{os.getpid()}.{time.time_ns()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                try:
+                    os.fsync(stream.fileno())
+                except OSError:
+                    pass
+        except Exception:
+            raise
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_vault_secret(root: Path | None, provider_id: str | None) -> str | None:
+    if root is None or not isinstance(provider_id, str) or not provider_id.strip():
+        return None
+    secrets_map = _read_secrets_map(root)
+    if not secrets_map:
+        return None
+    target_folded = provider_id.strip().casefold()
+    for pid, encoded in secrets_map.items():
+        if pid.casefold() == target_folded:
+            return _unprotect_secret(encoded)
+    return None
+
+
+def saved_secret_ids(root: Path | None) -> set[str]:
+    secrets_map = _read_secrets_map(root)
+    out: set[str] = set()
+    for pid, encoded in secrets_map.items():
+        if _unprotect_secret(encoded):
+            out.add(pid)
+    return out
+
+
+def has_saved_secret(root: Path | None, provider_id: str | None) -> bool:
+    return _resolve_vault_secret(root, provider_id) is not None
+
+
+def save_provider_secret(root: Path, provider_id: str, api_key: str) -> bool:
+    """Encrypt and store a custom provider API key outside custom-models.json."""
+    pid = validate_provider_id(provider_id)
+    if not isinstance(api_key, str):
+        raise ValueError("API 密钥必须是字符串")
+    secret = api_key.strip()
+    if not secret:
+        delete_provider_secret(root, pid)
+        return False
+    if len(secret) > MAX_SECRET_LEN or CONTROL_RE.search(secret):
+        raise ValueError("API 密钥长度或字符不合法")
+    secrets_map = _read_secrets_map(root)
+    folded = pid.casefold()
+    next_map = {k: v for k, v in secrets_map.items() if k.casefold() != folded}
+    next_map[pid] = _protect_secret(secret)
+    _write_secrets_map(root, next_map)
+    return True
+
+
+def delete_provider_secret(root: Path, provider_id: str) -> bool:
+    pid = validate_provider_id(provider_id)
+    secrets_map = _read_secrets_map(root)
+    if not secrets_map:
+        return False
+    folded = pid.casefold()
+    next_map = {k: v for k, v in secrets_map.items() if k.casefold() != folded}
+    if len(next_map) == len(secrets_map):
+        return False
+    _write_secrets_map(root, next_map)
+    return True
+
+
+def prune_provider_secrets(root: Path, valid_provider_ids: set[str]) -> bool:
+    target = root / SECRETS_FILE
+    if not target.exists() or target.is_symlink():
+        return False
+    secrets_map = _read_secrets_map(root)
+    if not secrets_map:
+        return False
+    valid_folded = {pid.casefold() for pid in valid_provider_ids if isinstance(pid, str) and pid}
+    next_map = {k: v for k, v in secrets_map.items() if k.casefold() in valid_folded}
+    if len(next_map) == len(secrets_map):
+        return False
+    _write_secrets_map(root, next_map)
+    return True
+
+
 def save_store(root: Path, payload: Any) -> dict[str, Any]:
     validated = validate_store(payload)
     _atomic_write(root / STORE_FILE, json.dumps(validated, ensure_ascii=False, indent=2) + "\n")
+    prune_provider_secrets(root, {p["id"] for p in validated.get("providers", [])})
     return validated
 
 
@@ -637,14 +881,18 @@ def sync_powertools(root: Path, *, powertools_path: Path | None = None) -> tuple
 def resolve_provider_secret(
     provider: dict[str, Any],
     *,
+    state_dir: Path | None = None,
     powertools_path: Path | None = None,
 ) -> str | None:
     """Resolve an execution token in memory without persisting or echoing secrets."""
     token_env = provider.get("tokenEnv")
     if isinstance(token_env, str) and token_env:
         val = os.environ.get(token_env)
-        if val:
+        if val and val.strip():
             return val.strip()
+    vault_secret = _resolve_vault_secret(state_dir, provider.get("id"))
+    if vault_secret:
+        return vault_secret
     if provider.get("source") == "powertools" and provider.get("powertoolsProviderId"):
         entries, _, _ = _read_powertools_raw(powertools_path)
         target_id = provider["powertoolsProviderId"]
@@ -834,6 +1082,40 @@ def pools_summary(models_map: dict[str, Any], store: dict[str, Any]) -> dict[str
     }
 
 
+def _enrich_store_credential_status(root: Path, store: dict[str, Any]) -> dict[str, Any]:
+    """Attach read-only secret availability metadata without exposing secret values."""
+    vault_folded = {pid.casefold() for pid in saved_secret_ids(root)}
+    enriched_providers: list[dict[str, Any]] = []
+    for prov in store.get("providers") or []:
+        if not isinstance(prov, dict):
+            continue
+        item = dict(prov)
+        pid = str(item.get("id") or "")
+        has_local = pid.casefold() in vault_folded
+        token_env = item.get("tokenEnv")
+        has_env = bool(isinstance(token_env, str) and token_env and os.environ.get(token_env, "").strip())
+        has_pt = item.get("source") == "powertools" and bool(item.get("hasApiKey"))
+        if has_local:
+            cred_src = "local-vault"
+        elif has_pt:
+            cred_src = "powertools"
+        elif has_env:
+            cred_src = "env"
+        elif token_env:
+            cred_src = "env-missing"
+        else:
+            cred_src = "none"
+        item["hasLocalSecret"] = has_local
+        item["hasEnvSecret"] = has_env
+        item["hasApiKey"] = bool(item.get("hasApiKey") or has_local)
+        item["credentialSource"] = cred_src
+        enriched_providers.append(item)
+    return {
+        **store,
+        "providers": enriched_providers,
+    }
+
+
 def document(
     root: Path,
     *,
@@ -848,15 +1130,17 @@ def document(
     if store is None:
         store, read_err = read_store(root)
         error = error or read_err
+    enriched_store = _enrich_store_credential_status(root, store)
     pt = inspect_powertools(powertools_path)
     if models_map is None:
         models_map = {}
-    summary = pools_summary(models_map, store)
+    summary = pools_summary(models_map, enriched_store)
     if host_models_doc is None:
         host_models_doc = host_models.discover_active(state_dir=root)
     doc: dict[str, Any] = {
-        "store": store,
+        "store": enriched_store,
         "powertools": pt,
+        "secretStorage": _secret_storage_info(),
         "pools": summary,
         "hostModels": host_models_doc,
         "roles": list(KNOWN_ROLES),
@@ -1177,18 +1461,23 @@ def _resolve_transient_provider_input(
     if transient_key:
         secret = transient_key
         cred_source = "inline"
-    elif token_env:
-        env_val = os.environ.get(token_env)
-        if env_val and env_val.strip():
-            secret = env_val.strip()
-            cred_source = f"env:{token_env}"
-        else:
-            cred_source = f"env:{token_env}:missing"
+    elif token_env and os.environ.get(token_env, "").strip():
+        secret = os.environ.get(token_env, "").strip()
+        cred_source = f"env:{token_env}"
     elif saved_provider is not None:
-        resolved = resolve_provider_secret(saved_provider, powertools_path=powertools_path)
+        resolved = resolve_provider_secret(saved_provider, state_dir=root, powertools_path=powertools_path)
         if resolved:
             secret = resolved
-            cred_source = "powertools" if saved_provider.get("source") == "powertools" else "saved"
+            if has_saved_secret(root, saved_provider.get("id")):
+                cred_source = "local-vault"
+            elif saved_provider.get("source") == "powertools":
+                cred_source = "powertools"
+            else:
+                cred_source = "saved"
+        elif token_env:
+            cred_source = f"env:{token_env}:missing"
+    elif token_env:
+        cred_source = f"env:{token_env}:missing"
 
     probe_flag = True if raw_input.get("probe") is None else bool(raw_input.get("probe"))
     return temp_provider, secret, cred_source, chosen_model, probe_flag
@@ -1221,7 +1510,7 @@ def fetch_provider_models(
             "count": 0,
             "models": [],
             "modelMeta": {},
-            "error": f"环境变量 {env_name} 未设置；可先在“临时测试密钥”框填入 Key 测试，或在系统环境中设置该变量。",
+            "error": f"环境变量 {env_name} 未设置；请在「API 密钥」框填入并勾选保存，或设置系统环境变量后重试。",
         }
 
     headers = _build_auth_headers(protocol, secret)
@@ -1321,7 +1610,7 @@ def test_provider_connection(
             "modelsPreview": [],
             "testedModel": chosen_model,
             "inferenceOk": None,
-            "error": f"环境变量 {env_name} 未设置；可先在“临时测试密钥”框填入 Key 测试。",
+            "error": f"环境变量 {env_name} 未设置；请在「API 密钥」框填入并勾选保存，或设置系统环境变量后重试。",
         }
 
     models_res = fetch_provider_models(
@@ -1379,6 +1668,7 @@ def test_provider_connection(
                     reasoning_effort=None,
                     timeout=call_timeout,
                     router_module=router,
+                    state_dir=root,
                     powertools_path=powertools_path,
                     resolved_token=secret,
                 )
@@ -1461,13 +1751,18 @@ def execute_custom_provider_call(
     reasoning_effort: str | None,
     timeout: float,
     router_module: Any,
+    state_dir: Path | None = None,
     powertools_path: Path | None = None,
     resolved_token: str | None = None,
 ) -> tuple[str | None, str | None, str | None, dict[str, Any]]:
     """Execute one non-streaming prompt call against a configured custom provider."""
     protocol = str(provider.get("protocol") or "openai").lower()
     base_url = str(provider["baseUrl"]).rstrip("/")
-    token = resolved_token if resolved_token is not None else resolve_provider_secret(provider, powertools_path=powertools_path)
+    token = (
+        resolved_token
+        if resolved_token is not None
+        else resolve_provider_secret(provider, state_dir=state_dir, powertools_path=powertools_path)
+    )
     token_env = provider.get("tokenEnv")
     if isinstance(token_env, str) and token_env and not token:
         raise router_module.ApiRequestError(

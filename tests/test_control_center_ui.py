@@ -367,6 +367,41 @@ function clickUpdate() {
   assert.match(element('overview-quota').textContent, /1 渠道 \/ 3 模型/);
   assert.match(element('project-agents').textContent, /疑似静默断流.*仅预警/);
   assert.match(element('project-agents').textContent, /执行工具：read_file · 步骤 3\/9 · 用时 45s/);
+
+  // Theme preference and host theme-change luminance sync + explicit fresh refresh
+  const docEl = { dataset: {} };
+  context.document.documentElement = docEl;
+  const freshUrls = [];
+  context.fetch = async (url) => {
+    freshUrls.push(url);
+    return response(true, context.richSnap);
+  };
+  run("applyThemePreference('dark')");
+  assert.equal(docEl.dataset.theme, 'dark');
+  assert.match(element('theme-toggle').textContent, /深色/);
+  run("applyThemePreference('system')");
+  context.hostMsg = { data: { type: 'theme-change', payload: { cssVariables: { '--background': '#1b1b1b' } } } };
+  run("state.hostDarkHint = parseCssColorLuminance(hostMsg.data.payload.cssVariables['--background']) < 0.45; applyThemePreference(state.themePreference)");
+  assert.equal(docEl.dataset.theme, 'dark');
+  assert.match(element('theme-toggle').textContent, /跟随宿主\(深\)/);
+  await run("refresh({ fresh: true })");
+  assert.equal(freshUrls[0], '/api/snapshot?fresh=1');
+
+  // Overview recent-agents surfaces active top-level turns & model details alongside subagents
+  context.topTurnSnap = {
+    counts: { activeProjects: 1, activeTurns: 1, active: 0, native: 0, api: 0, muse: 0, waiting: 0, unknown: 0 },
+    projects: [], coverage: {}, components: {},
+    agents: [{ agentId: 'old-dead', source: 'api', model: 'legacy-m', status: 'unknown', heartbeatAt: '2026-12-02T00:00:00Z' }],
+    activeTurnDetails: [{ sessionId: 'main-8400', title: '游先锋压缩工作台', routeSource: 'antigravity-host', harness: 'antigravity', model: 'gemini-4-hydrogen-high', status: 'working', phase: 'thinking' }],
+    projectTree: [{
+      name: '编程综合体', path: 'C:/repo', chats: [{
+        sessionId: 'main-8400', title: '游先锋压缩工作台', status: 'working', model: 'gemini-4-hydrogen-high', agents: [],
+      }],
+    }],
+  };
+  run("state.snapshot = topTurnSnap; renderSnapshot(topTurnSnap)");
+  assert.match(element('recent-agents').children[0].textContent, /游先锋压缩工作台.*顶层主对话.*gemini-4-hydrogen-high/);
+  assert.match(element('overview-projects').textContent, /模型 gemini-4-hydrogen-high/);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 '''
         result = subprocess.run(

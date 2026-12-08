@@ -119,6 +119,11 @@ const state = {
   agentPathsDoc: null,
   agentPathsLoaded: false,
   agentPathsBusy: "",
+  themePreference: "system",
+  hostDarkHint: null,
+  lastFocusRefreshAt: 0,
+  pendingFresh: false,
+  customModelsLastLoadedAt: 0,
 };
 
 for (const field of countFields) field.toggleAttribute("data-missing", true);
@@ -230,8 +235,10 @@ function updateView() {
     if (link.dataset.viewLink === view) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
-  if (view === "custom-models" && state.ready && !state.customModelsLoaded && !state.customModelsBusy && !state.customModelsLoading) {
-    loadCustomModels();
+  if (view === "custom-models" && state.ready && !state.customModelsBusy && !state.customModelsLoading) {
+    if (!state.customModelsLoaded || Date.now() - state.customModelsLastLoadedAt > 15000) {
+      loadCustomModels();
+    }
   }
   if (view === "projects" && state.ready && !state.agentPathsLoaded && !state.agentPathsBusy) {
     loadAgentPaths();
@@ -618,8 +625,15 @@ function projectGroup(project, index, compact = false, bucket = "active") {
   identity.append(node("strong", project.name || project.label || pathName(project.path)));
   if (project.path) identity.append(node("span", project.path, "project-group-path identifier"));
   const total = chats.reduce((count, chat) => count + totalAgents(chat), 0);
-  summary.append(identity, node("span", chats.length + " 个任务 · " + activeChats + " 个活跃任务 · "
-    + total + " 个已关联子代理" + (active ? " · " + active + " 个运行中" : ""), "project-group-count"));
+  const activeModels = [...new Set(chats.filter(chatActivity).map(c => c.actualModel || c.model || c.requestedModel).filter(Boolean))];
+  const summaryParts = [
+    chats.length + " 个任务",
+    activeChats + " 个活跃任务",
+    total + " 个已关联子代理",
+  ];
+  if (active) summaryParts.push(active + " 个运行中");
+  if (activeModels.length) summaryParts.push("模型 " + activeModels.slice(0, 2).join(", "));
+  summary.append(identity, node("span", summaryParts.join(" · "), "project-group-count"));
   group.append(summary);
   const visibleChats = compact ? chats.slice(0, 2) : chats;
   for (const chat of visibleChats) {
@@ -648,7 +662,10 @@ function projectGroup(project, index, compact = false, bucket = "active") {
       list.append(...shown.map(projectAgent));
       section.append(list);
     } else {
-      section.append(node("p", "尚未观测到该任务的子代理；接入运行事件后会自动显示。", "task-empty"));
+      const msg = chatActivity(chat)
+        ? "当前由主对话直接执行，暂未派发子代理（调用子代理时会自动挂在下方）。"
+        : "尚未观测到该任务的子代理；接入运行事件后会自动显示。";
+      section.append(node("p", msg, "task-empty"));
     }
     if (compact && children.length > shown.length) section.append(node("p", "另有 " + (children.length - shown.length) + " 个子代理，可在子代理页查看。", "task-empty"));
     if (chat.agentsTruncated) section.append(node("p", "采集展示数量已达上限，仅展示最近记录；总数包含全部关联子代理。", "task-empty"));
@@ -748,9 +765,17 @@ function renderProjectTree(data, { query = "", source = "" } = {}) {
 function recentAgent(agent) {
   const row = node("li", undefined, "recent-row");
   const identity = node("div");
+  const title = agent.isTopTurn
+    ? (firstDisplay(agent.title, agent.sessionId) || "未命名任务")
+    : firstDisplay(agent.agentName, agent.role, agent.agentId);
+  const subtitleParts = [
+    agent.isTopTurn ? "顶层主对话" : label(sourceNames, agent.source),
+    modelDetail(agent) || display(agent.model),
+    harnessLabel(agent),
+  ].filter(Boolean);
   identity.append(
-    node("h3", display(agent.agentId), "identifier"),
-    node("p", [label(sourceNames, agent.source), modelDetail(agent) || display(agent.model), harnessLabel(agent)].filter(Boolean).join(" · "), "detail"),
+    node("h3", display(title), "identifier"),
+    node("p", subtitleParts.join(" · "), "detail"),
   );
   const pBadge = phaseBadge(agent);
   if (pBadge) identity.append(pBadge);
@@ -976,10 +1001,33 @@ function renderSnapshot(data) {
   renderQuotaSummary(data.quotaSummary);
   renderHostSources(data.hostSources);
 
-  const recent = [...data.agents]
-    .sort((first, second) => (Date.parse(second.heartbeatAt) || 0) - (Date.parse(first.heartbeatAt) || 0))
-    .slice(0, 5);
-  showCollection("recent-agents", "recent-empty", recent.map(recentAgent), "当前没有子代理运行记录。");
+  const treeTitles = new Map();
+  for (const proj of projectTree(data)) {
+    for (const chat of (proj.chats || [])) {
+      if (chat.sessionId && chat.title) treeTitles.set(chat.sessionId, chat.title);
+    }
+  }
+  const activeAgentIds = new Set((data.agents || []).map(a => a.agentId).filter(Boolean));
+  const liveTurnItems = (Array.isArray(data.activeTurnDetails) ? data.activeTurnDetails : [])
+    .filter(t => t && !activeAgentIds.has(t.sessionId))
+    .map(t => ({
+      ...t,
+      isTopTurn: true,
+      agentId: t.sessionId,
+      title: firstDisplay(treeTitles.get(t.sessionId), t.title, t.sessionId),
+      source: t.routeSource === "antigravity-host" ? "host" : (t.source || "native"),
+    }));
+  const completedRecent = (Array.isArray(data.recentCompletedAgents) ? data.recentCompletedAgents : [])
+    .filter(a => a && !activeAgentIds.has(a.agentId));
+  const combinedRecent = [...(data.agents || []), ...liveTurnItems, ...completedRecent]
+    .sort((first, second) => {
+      const rank = item => (liveAgent(item) ? 0 : item.status === "waiting" ? 1 : item.status === "unknown" ? 3 : 2);
+      return rank(first) - rank(second)
+        || (Date.parse(second.endedAt || second.heartbeatAt || second.updatedAt || 0) || 0)
+          - (Date.parse(first.endedAt || first.heartbeatAt || first.updatedAt || 0) || 0);
+    })
+    .slice(0, 8);
+  showCollection("recent-agents", "recent-empty", combinedRecent.map(recentAgent), "当前没有活跃任务或子代理运行记录。");
 
   const coverage = Object.entries(data.coverage || {}).map(([source, observed]) => coverageRow(source, observed));
   showCollection("coverage", "coverage-empty", coverage, "快照中暂无记录范围。");
@@ -2322,7 +2370,7 @@ function showConnection(connected) {
   if (indicator.textContent !== status) indicator.textContent = status;
   const notice = el("sync-notice");
   const updated = el("updated-at");
-  if (state.lastGoodAt) updated.textContent = "更新于 " + dateLabel(state.lastGoodAt, timeFormat);
+  if (state.lastGoodAt) updated.textContent = "自动同步 · " + dateLabel(state.lastGoodAt, timeFormat);
   else updated.textContent = "尚无快照";
 
   notice.hidden = connected;
@@ -2334,9 +2382,10 @@ function showConnection(connected) {
   }
 }
 
-async function getSnapshot() {
+async function getSnapshot({ fresh = false } = {}) {
   try {
-    const response = await fetch("/api/snapshot", {
+    const endpoint = fresh ? "/api/snapshot?fresh=1" : "/api/snapshot";
+    const response = await fetch(endpoint, {
       cache: "no-store",
       signal: AbortSignal.timeout(6000),
     });
@@ -2372,14 +2421,24 @@ function pollMuseBrowser() {
   loadMuseBrowser({ preserveForm: state.museBrowserDirty, quiet: true });
 }
 
-function refresh() {
+function refresh(options = {}) {
   if (!state.ready) return;
   clearTimeout(state.timer);
-  if (state.poll) return state.poll;
+  const fresh = Boolean(options && (options.fresh === true || "type" in options));
+  if (state.poll) {
+    if (fresh) state.pendingFresh = true;
+    return state.poll;
+  }
+  if (fresh) state.lastFocusRefreshAt = Date.now();
   pollMuseBrowser();
-  state.poll = getSnapshot().finally(() => {
+  state.poll = getSnapshot({ fresh }).finally(() => {
     state.poll = null;
-    state.timer = setTimeout(refresh, document.hidden ? 10000 : 1000);
+    if (state.pendingFresh) {
+      state.pendingFresh = false;
+      refresh({ fresh: true });
+      return;
+    }
+    state.timer = setTimeout(() => refresh({ fresh: false }), document.hidden ? 5000 : 1000);
   });
   return state.poll;
 }
@@ -2566,7 +2625,21 @@ function renderCustomProvidersList(store) {
     head.append(title, badge);
     item.append(head);
     const mappingCount = Object.keys(prov.modelMapping || {}).length;
-    const keyLabel = prov.hasApiKey ? "已关联密钥" : (prov.tokenEnv ? "环境变量 " + prov.tokenEnv : "无密钥");
+    const hasPowertoolsCred = prov.source === "powertools" && Boolean(prov.hasApiKey);
+    const hasEnvCred = Boolean(prov.tokenEnv && prov.hasEnvSecret === true);
+    const hasUsableCred = Boolean(prov.hasLocalSecret || hasPowertoolsCred || hasEnvCred);
+    if (prov.enabled !== false && !hasUsableCred) {
+      const warnBadge = node("span", prov.tokenEnv ? "环境变量未设（将报 401）" : "缺少密钥（将报 401）", "review-model-state");
+      warnBadge.dataset.tone = "warning";
+      head.append(warnBadge);
+    }
+    const keyLabel = prov.hasLocalSecret
+      ? "已存本机加密凭据"
+      : (hasPowertoolsCred
+        ? "已关联 Powertools 密钥"
+        : (prov.tokenEnv
+          ? `环境变量 ${prov.tokenEnv}${prov.hasEnvSecret === false ? "（未设置）" : ""}`
+          : "未配置密钥"));
     item.append(node("p", `${prov.baseUrl} · ${(prov.models || []).length} 个模型 · ${mappingCount} 条映射 · ${keyLabel}`, "review-model-reason"));
     if (Array.isArray(prov.models) && prov.models.length) {
       item.append(node("p", "模型：" + prov.models.slice(0, 12).join(", ") + (prov.models.length > 12 ? " …" : ""), "review-model-reason"));
@@ -2587,7 +2660,14 @@ function renderCustomProvidersList(store) {
     const delBtn = node("button", "删除");
     delBtn.type = "button";
     delBtn.dataset.customProviderDelete = prov.id;
-    actions.append(testBtn, syncBtn, editBtn, toggleBtn, delBtn);
+    actions.append(testBtn, syncBtn, editBtn, toggleBtn);
+    if (prov.hasLocalSecret) {
+      const clearKeyBtn = node("button", "清除密钥");
+      clearKeyBtn.type = "button";
+      clearKeyBtn.dataset.customProviderClearSecret = prov.id;
+      actions.append(clearKeyBtn);
+    }
+    actions.append(delBtn);
     item.append(actions);
     return item;
   });
@@ -2694,6 +2774,10 @@ function renderCustomModelsDoc(doc, { statusMessage = "", statusTone = "neutral"
   el("custom-powertools-status").textContent = pt.available
     ? `已检测到 Powertools 配置：${ptProviders.length} 个供应商（${ptProviders.map(p => p.name).join("、") || "无"}）`
     : (pt.error || "未检测到本机 Powertools 自定义供应商文件。");
+  const secNote = el("custom-secret-storage-note");
+  if (secNote && doc.secretStorage?.label) {
+    secNote.textContent = `当前凭据后端：${doc.secretStorage.label}；取消勾选则仅用于本次测试。`;
+  }
   const counts = doc.pools?.counts || {};
   el("custom-pool-summary").textContent = `当前实时池统计：自定义模型 ${counts.custom || 0} · 本机实时网关 ${counts.localGateway || 0} · 宿主原生 ${counts.hostNative || 0}`;
   const activeHost = doc.hostModels?.activeHost
@@ -2741,6 +2825,7 @@ async function loadCustomModels() {
     const response = await fetch("/api/custom-models", { cache: "no-store", signal: AbortSignal.timeout(6000) });
     const payload = await responsePayload(response);
     if (!response.ok) throw new Error(responseMessage(payload, "自定义模型读取失败。"));
+    state.customModelsLastLoadedAt = Date.now();
     renderCustomModelsDoc(payload);
   } catch (error) {
     setCustomModelsStatus(error?.message || "自定义模型读取失败。", "negative");
@@ -2749,15 +2834,48 @@ async function loadCustomModels() {
   }
 }
 
-async function saveCustomModelsStore(nextStore, successMessage) {
+async function saveCustomModelsStore(nextStore, successMessage, { postSaveSecret = null } = {}) {
   setCustomModelsBusy("save");
   setCustomModelsStatus("正在保存配置。", "neutral");
+  let savedConfigPayload = null;
   try {
-    const payload = await reviewMutation("/api/custom-models", nextStore);
-    renderCustomModelsDoc(payload, { statusMessage: successMessage, statusTone: "positive" });
+    savedConfigPayload = await reviewMutation("/api/custom-models", nextStore);
+    let finalPayload = savedConfigPayload;
+    if (postSaveSecret && postSaveSecret.providerId && postSaveSecret.apiKey) {
+      finalPayload = await reviewMutation("/api/custom-models/provider-secret", postSaveSecret);
+    }
+    renderCustomModelsDoc(finalPayload, { statusMessage: successMessage, statusTone: "positive" });
+    loadReviewSettings();
+    return true;
+  } catch (error) {
+    if (savedConfigPayload) {
+      renderCustomModelsDoc(savedConfigPayload, {
+        statusMessage: `渠道配置已保存，但加密凭据保存失败：${error?.message || "未知错误"}`,
+        statusTone: "warning",
+      });
+      return false;
+    }
+    setCustomModelsStatus(error?.message || "保存失败。", "negative");
+    return false;
+  } finally {
+    setCustomModelsBusy("");
+  }
+}
+
+async function clearCustomProviderSecret(pid) {
+  if (!state.ready || state.customModelsBusy || !pid) return;
+  setCustomModelsBusy("save");
+  setCustomModelsStatus(`正在清除渠道 ${pid} 的本机加密密钥...`, "neutral");
+  try {
+    const payload = await reviewMutation("/api/custom-models/provider-secret", {
+      providerId: pid,
+      action: "delete",
+      apiKey: "",
+    });
+    renderCustomModelsDoc(payload, { statusMessage: `已清除渠道 ${pid} 的本机加密密钥。`, statusTone: "positive" });
     loadReviewSettings();
   } catch (error) {
-    setCustomModelsStatus(error?.message || "保存失败。", "negative");
+    setCustomModelsStatus(error?.message || "清除密钥失败。", "negative");
   } finally {
     setCustomModelsBusy("");
   }
@@ -2939,7 +3057,7 @@ async function submitCustomProvider(event) {
       name,
       source: existing?.source || "manual",
       ...(existing?.powertoolsProviderId ? { powertoolsProviderId: existing.powertoolsProviderId } : {}),
-      ...(existing?.hasApiKey !== undefined ? { hasApiKey: existing.hasApiKey } : {}),
+      ...(existing?.source === "powertools" && existing?.hasApiKey !== undefined ? { hasApiKey: existing.hasApiKey } : {}),
       protocol,
       baseUrl,
       tokenEnv,
@@ -2952,8 +3070,19 @@ async function submitCustomProvider(event) {
     };
     const nextProviders = (current.providers || []).filter(p => p.id.toLowerCase() !== id.toLowerCase());
     nextProviders.push(entry);
-    await saveCustomModelsStore({ ...current, providers: nextProviders }, `已保存自定义渠道 ${name}（未持久化任何临时测试密钥）。`);
-    el("custom-provider-apikey").value = "";
+    const enteredKey = el("custom-provider-apikey").value.trim();
+    const shouldPersistSecret = Boolean(enteredKey && el("custom-provider-save-secret")?.checked);
+    const statusMsg = shouldPersistSecret
+      ? `已保存自定义渠道 ${name}，并将密钥加密写入本机凭据库（未进入 custom-models.json）。`
+      : (enteredKey
+        ? `已保存自定义渠道 ${name}（未持久化任何临时测试密钥）。`
+        : `已保存自定义渠道 ${name}。`);
+    const ok = await saveCustomModelsStore(
+      { ...current, providers: nextProviders },
+      statusMsg,
+      shouldPersistSecret ? { postSaveSecret: { providerId: id, apiKey: enteredKey } } : {},
+    );
+    if (ok) el("custom-provider-apikey").value = "";
   } catch (error) {
     setCustomModelsStatus(error?.message || "渠道输入格式有误。", "negative");
   }
@@ -2981,9 +3110,10 @@ function handleCustomProviderAction(event) {
   const syncBtn = event.target.closest?.("[data-custom-provider-sync]");
   const editBtn = event.target.closest?.("[data-custom-provider-edit]");
   const toggleBtn = event.target.closest?.("[data-custom-provider-toggle]");
+  const clearSecretBtn = event.target.closest?.("[data-custom-provider-clear-secret]");
   const delBtn = event.target.closest?.("[data-custom-provider-delete]");
   const current = state.customModelsDoc?.store;
-  if (!current || (!testBtn && !syncBtn && !editBtn && !toggleBtn && !delBtn)) return;
+  if (!current || (!testBtn && !syncBtn && !editBtn && !toggleBtn && !clearSecretBtn && !delBtn)) return;
   if (testBtn) {
     const pid = testBtn.dataset.customProviderTest;
     const prov = (current.providers || []).find(p => p.id === pid);
@@ -3017,6 +3147,8 @@ function handleCustomProviderAction(event) {
     const pid = toggleBtn.dataset.customProviderToggle;
     const providers = (current.providers || []).map(p => p.id === pid ? { ...p, enabled: p.enabled === false } : p);
     saveCustomModelsStore({ ...current, providers }, `已切换渠道 ${pid} 状态。`);
+  } else if (clearSecretBtn) {
+    clearCustomProviderSecret(clearSecretBtn.dataset.customProviderClearSecret);
   } else if (delBtn) {
     const pid = delBtn.dataset.customProviderDelete;
     const providers = (current.providers || []).filter(p => p.id !== pid);
@@ -3247,13 +3379,113 @@ function handleAgentPathAction(event) {
   }
 }
 
+function parseCssColorLuminance(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  let r, g, b;
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      r = parseInt(hex[0] + hex[0], 16);
+      g = parseInt(hex[1] + hex[1], 16);
+      b = parseInt(hex[2] + hex[2], 16);
+    } else if (hex.length >= 6) {
+      r = parseInt(hex.slice(0, 2), 16);
+      g = parseInt(hex.slice(2, 4), 16);
+      b = parseInt(hex.slice(4, 6), 16);
+    }
+  } else {
+    const m = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+    if (m) {
+      r = Number(m[1]);
+      g = Number(m[2]);
+      b = Number(m[3]);
+    }
+  }
+  if (![r, g, b].every(Number.isFinite)) return null;
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+}
+
+function applyThemePreference(pref, { persist = false } = {}) {
+  const normalized = pref === "light" || pref === "dark" ? pref : "system";
+  state.themePreference = normalized;
+  if (persist) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        if (normalized === "system") localStorage.removeItem("coding-hub-theme");
+        else localStorage.setItem("coding-hub-theme", normalized);
+      }
+    } catch {}
+  }
+  let effective = normalized;
+  if (normalized === "system" && typeof state.hostDarkHint === "boolean") {
+    effective = state.hostDarkHint ? "dark" : "light";
+  }
+  const rootEl = typeof document !== "undefined" ? document.documentElement : null;
+  if (rootEl && rootEl.dataset) {
+    rootEl.dataset.theme = effective;
+  }
+  const btn = el("theme-toggle");
+  if (btn) {
+    const labels = {
+      system: typeof state.hostDarkHint === "boolean"
+        ? `主题：跟随宿主(${state.hostDarkHint ? "深" : "浅"})`
+        : "主题：自动",
+      light: "主题：浅色",
+      dark: "主题：深色",
+    };
+    btn.textContent = labels[normalized];
+  }
+}
+
+function initThemeAndLiveSync() {
+  let saved = "system";
+  try {
+    if (typeof localStorage !== "undefined") {
+      const stored = localStorage.getItem("coding-hub-theme");
+      if (stored === "light" || stored === "dark") saved = stored;
+    }
+  } catch {}
+  applyThemePreference(saved);
+  el("theme-toggle")?.addEventListener("click", () => {
+    const order = ["system", "dark", "light"];
+    const next = order[(order.indexOf(state.themePreference) + 1) % order.length];
+    applyThemePreference(next, { persist: true });
+  });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("message", event => {
+      if (event.data?.type === "theme-change") {
+        const vars = event.data?.payload?.cssVariables || {};
+        const lum = parseCssColorLuminance(vars["--background"] || vars["--vscode-editor-background"] || "");
+        if (lum !== null) {
+          state.hostDarkHint = lum < 0.45;
+          applyThemePreference(state.themePreference);
+        }
+      }
+    });
+    window.addEventListener("focus", () => {
+      if (!state.ready || document.hidden) return;
+      if (Date.now() - state.lastFocusRefreshAt >= 1200) {
+        refresh({ fresh: true });
+        const view = requestedViewFromLocation() || "overview";
+        if (view === "custom-models" && !state.customModelsBusy && !state.customModelsLoading) loadCustomModels();
+      }
+    });
+  }
+  try {
+    window?.sidecar?.onWorkspaceChange?.(() => {
+      if (state.ready) refresh({ fresh: true });
+    });
+  } catch {}
+}
+
 window.addEventListener("hashchange", updateView);
 document.addEventListener("visibilitychange", () => {
   if (!state.ready) return;
-  if (!document.hidden) refresh();
+  if (!document.hidden) refresh({ fresh: true });
   else if (!state.poll) {
     clearTimeout(state.timer);
-    state.timer = setTimeout(refresh, 10000);
+    state.timer = setTimeout(() => refresh({ fresh: false }), 5000);
   }
 });
 el("refresh").addEventListener("click", refresh);
@@ -3326,6 +3558,7 @@ el("upstream-components").addEventListener("change", event => {
   if (select) changeComponentPolicy(select);
 });
 
+initThemeAndLiveSync();
 updateView();
 start();
 

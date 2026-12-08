@@ -12,11 +12,14 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import sys
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from host_state import write_snapshot
 import agent_paths
 import custom_models
@@ -35,8 +38,16 @@ WEB_ROOT = Path(__file__).resolve().parents[3] / "control-center"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COMPONENT_UPDATER = Path(__file__).with_name("component-updater.py")
 CODING_HUB = REPO_ROOT / "plugins" / "coding-hub" / "scripts" / "coding_hub.py"
+ANTIGRAVITY_HOST_BRIDGE = REPO_ROOT / "plugins" / "coding-hub" / "scripts" / "antigravity_host_bridge.py"
 MAX_REQUEST_BYTES = 128 * 1024
 REQUEST_TIMEOUT_SECONDS = 30
+_LIVE_HOST_COOLDOWN_SECONDS = 1.0
+_LIVE_HOST_FORCE_MIN_INTERVAL_SECONDS = 0.5
+_QUOTA_CACHE_TTL_SECONDS = 5.0
+_LIVE_HOST_LOCK = threading.Lock()
+_LIVE_HOST_LAST_ATTEMPT: dict[str, float] = {}
+_QUOTA_CACHE_LOCK = threading.Lock()
+_QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 UNIFIED_COMPONENT_FIELDS = (
     "currentVersion",
     "currentCommit",
@@ -237,9 +248,59 @@ def _custom_models_context(root: Path, store: dict[str, Any] | None = None, *, t
     }
 
 
-def _snapshot_quota_summary() -> dict[str, Any] | None:
+@lru_cache(maxsize=1)
+def _antigravity_bridge() -> Any | None:
+    if not ANTIGRAVITY_HOST_BRIDGE.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("coding_hub_antigravity_bridge", ANTIGRAVITY_HOST_BRIDGE)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _maybe_refresh_live_hosts(root: Path, *, force: bool = False) -> None:
+    bridge = _antigravity_bridge()
+    if bridge is None:
+        return
+    key = str(root)
+    now_m = time.monotonic()
+    if not force:
+        snap_path = root / "host-snapshots" / "antigravity.json"
+        try:
+            st = snap_path.stat()
+            if (time.time() - st.st_mtime) < 0.9:
+                return
+        except OSError:
+            pass
+    min_interval = _LIVE_HOST_FORCE_MIN_INTERVAL_SECONDS if force else _LIVE_HOST_COOLDOWN_SECONDS
+    with _LIVE_HOST_LOCK:
+        last = _LIVE_HOST_LAST_ATTEMPT.get(key, 0.0)
+        if (now_m - last) < min_interval:
+            return
+        _LIVE_HOST_LAST_ATTEMPT[key] = now_m
+    try:
+        bridge.write_once(root)
+    except Exception:
+        pass
+
+
+def _invalidate_snapshot_quota_cache() -> None:
+    with _QUOTA_CACHE_LOCK:
+        _QUOTA_CACHE.clear()
+
+
+def _snapshot_quota_summary(*, force: bool = False) -> dict[str, Any] | None:
     try:
         root = state_dir()
+        cache_key = str(root)
+        now_m = time.monotonic()
+        if not force:
+            with _QUOTA_CACHE_LOCK:
+                cached = _QUOTA_CACHE.get(cache_key)
+                if cached is not None and (now_m - cached[0]) < _QUOTA_CACHE_TTL_SECONDS:
+                    return cached[1]
         router = review_settings.load_router()
         store, _ = custom_models.read_store(root)
         gw_url = None
@@ -258,7 +319,7 @@ def _snapshot_quota_summary() -> dict[str, Any] | None:
             health_state = None
         active_host_id = host_models.detect_current_host(root)
         active_host_name = host_models.HOST_LABELS.get(active_host_id, active_host_id)
-        return pool_quota.collect_quota_summary(
+        doc = pool_quota.collect_quota_summary(
             gateway_base_url=gw_url,
             gateway_headers=gw_headers,
             gateway_token=gw_token,
@@ -270,6 +331,10 @@ def _snapshot_quota_summary() -> dict[str, Any] | None:
             current_host=active_host_id,
             current_host_name=active_host_name,
         )
+        if doc is not None:
+            with _QUOTA_CACHE_LOCK:
+                _QUOTA_CACHE[cache_key] = (time.monotonic(), doc)
+        return doc
     except Exception:
         return None
 
@@ -345,8 +410,12 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send(200, _json_bytes({"token": self.hub_server.token or ""}))
             return
         if path == "/api/snapshot":
+            query = parse_qs(urlparse(self.path).query)
+            fresh = query.get("fresh", [""])[0] in {"1", "true", "yes"}
+            if self.hub_server.live_host_refresh:
+                _maybe_refresh_live_hosts(state_dir(), force=fresh)
             snap = snapshot()
-            quota_doc = _snapshot_quota_summary()
+            quota_doc = _snapshot_quota_summary(force=fresh)
             if quota_doc is not None:
                 snap["quotaSummary"] = quota_doc
             self._send(200, _json_bytes(snap))
@@ -483,6 +552,7 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/api/custom-models":
                 root = state_dir()
                 saved = custom_models.save_store(root, payload)
+                _invalidate_snapshot_quota_cache()
                 ctx = _custom_models_context(root, store=saved, try_live=False)
                 self._send(200, _json_bytes(custom_models.document(
                     root,
@@ -492,6 +562,29 @@ class HubHandler(BaseHTTPRequestHandler):
                     catalog_info={"source": ctx.get("catalogSource"), "liveError": ctx.get("liveError")},
                     host_models_doc=ctx.get("hostModels"),
                 )))
+                return
+            if path == "/api/custom-models/provider-secret":
+                if not isinstance(payload, dict):
+                    raise ValueError("凭据保存请求必须是 JSON 对象。")
+                root = state_dir()
+                provider_id = payload.get("providerId")
+                api_key = "" if payload.get("action") == "delete" else payload.get("apiKey")
+                if not isinstance(provider_id, str) or not isinstance(api_key, str):
+                    raise ValueError("providerId 与 apiKey 必须是字符串。")
+                stored_secret = custom_models.save_provider_secret(root, provider_id, api_key)
+                _invalidate_snapshot_quota_cache()
+                ctx = _custom_models_context(root, try_live=False)
+                doc = custom_models.document(
+                    root,
+                    store=ctx["store"],
+                    error=ctx["readError"],
+                    models_map=ctx["modelsMap"],
+                    quota_summary=ctx.get("quotaSummary"),
+                    catalog_info={"source": ctx.get("catalogSource"), "liveError": ctx.get("liveError")},
+                    host_models_doc=ctx.get("hostModels"),
+                )
+                doc["secretAction"] = "saved" if stored_secret else "deleted"
+                self._send(200, _json_bytes(doc))
                 return
             if path == "/api/custom-models/fetch-models":
                 root = state_dir()
@@ -506,6 +599,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     raise ValueError("同步 Powertools 供应商使用空 JSON 对象即可。")
                 root = state_dir()
                 saved, sync_stats = custom_models.sync_powertools(root)
+                _invalidate_snapshot_quota_cache()
                 ctx = _custom_models_context(root, store=saved, try_live=False)
                 doc = custom_models.document(
                     root,
@@ -667,10 +761,25 @@ class HubServer(ThreadingHTTPServer):
     block_on_close = True
     allow_reuse_address = True
 
-    def __init__(self, address: tuple[str, int], token: str | None = None):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        token: str | None = None,
+        *,
+        live_host_refresh: bool = False,
+    ):
         self.token = token or os.environ.get("CODING_HUB_TOKEN")
+        self.live_host_refresh = bool(
+            live_host_refresh or os.environ.get("CODING_HUB_LIVE_HOST_REFRESH") == "1"
+        )
         self.address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
         super().__init__(address, HubHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
 
 
 def publish_runtime_location(url: str) -> None:
@@ -698,10 +807,16 @@ def main(argv: list[str] | None = None) -> int:
     if not token:
         token = secrets.token_urlsafe(24)
         print(f"CODING_HUB_TOKEN={token}")
-    server = HubServer((args.host, args.port), token)
+    server = HubServer((args.host, args.port), token, live_host_refresh=True)
     url_host = f"[{args.host}]" if ":" in args.host else args.host
     if not args.no_publish_location:
         publish_runtime_location(f"http://{url_host}:{server.server_port}/")
+    threading.Thread(
+        target=_maybe_refresh_live_hosts,
+        args=(state_dir(),),
+        kwargs={"force": True},
+        daemon=True,
+    ).start()
     print(f"Coding Hub listening on http://{url_host}:{args.port}")
     try:
         server.serve_forever()

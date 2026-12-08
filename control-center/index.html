@@ -6,6 +6,12 @@
   <title>运行控制台 · 任务路由</title>
   <script>
     if (location.protocol === "file:") location.replace("http://127.0.0.1:8766/" + location.hash);
+    try {
+      const savedTheme = localStorage.getItem("coding-hub-theme");
+      if (savedTheme === "light" || savedTheme === "dark") {
+        document.documentElement.dataset.theme = savedTheme;
+      }
+    } catch {}
   </script>
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/component-update.js" defer></script>
@@ -21,7 +27,10 @@
       </a>
       <div class="topbar-context">
         <span class="workspace">本机运行控制台</span>
-        <span id="connection" class="connection" data-state="loading" role="status">正在连接</span>
+        <div class="topbar-actions">
+          <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换控制台明暗主题">主题：自动</button>
+          <span id="connection" class="connection" data-state="loading" role="status">正在连接</span>
+        </div>
       </div>
     </header>
 
@@ -423,11 +432,15 @@
               </div>
             </div>
             <div class="settings-row">
-              <label for="custom-provider-apikey">临时测试密钥</label>
+              <label for="custom-provider-apikey">API 密钥（可选）</label>
               <div class="review-model-controls">
                 <input id="custom-provider-apikey" type="password" autocomplete="off" spellcheck="false"
-                  placeholder="可选：仅用于本次「测试连接」与「同步上游模型」，绝不落盘保存">
-                <p class="field-help">未设环境变量时可直接在此输入临时 Key 点击测试或拉取模型；保存渠道时会自动清空、不会持久化明文密钥。</p>
+                  placeholder="可选：输入 API Key 用于「测试连接 / 同步模型」，或保存至本机加密凭据库">
+                <label class="review-mode-choice">
+                  <input id="custom-provider-save-secret" type="checkbox" checked>
+                  <span>保存渠道时加密存入本机凭据库（不写入 custom-models.json 与代码仓库，跨宿主 CLI 通用）</span>
+                </label>
+                <p id="custom-secret-storage-note" class="field-help">未配置环境变量且不使用 Powertools 时，勾选此项可将 Key 存入本机隔离加密凭据文件；取消勾选则仅用于本次测试，不落盘保存。</p>
               </div>
             </div>
             <div class="settings-row">

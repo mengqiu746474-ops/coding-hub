@@ -2703,6 +2703,7 @@ def execute_models(
     custom_providers: dict[str, dict[str, Any]] | None = None,
     alias_to_key: dict[str, str] | None = None,
     strict_requested: bool = False,
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     if max_attempts < 1:
         raise RouterError("--max-attempts 必须大于等于 1")
@@ -2956,6 +2957,7 @@ def execute_models(
                         reasoning_effort=(payload.get("reasoning") or {}).get("effort"),
                         timeout=timeout,
                         router_module=sys.modules[__name__],
+                        state_dir=state_dir or default_state_dir(),
                     )
                 else:
                     response = request_json(
@@ -3519,7 +3521,13 @@ def execute_main(argv: list[str]) -> int:
             base_url="http://127.0.0.1:1/v1",
             wire_api="responses",
         )
-    health_state = load_health_state(args.health_state)
+    custom_state_dir = (
+        args.custom_models.expanduser().resolve(strict=False).parent
+        if args.custom_models is not None
+        else default_state_dir()
+    )
+    effective_health_path = args.health_state or (custom_state_dir / "router-health.json")
+    health_state = load_health_state(effective_health_path)
     provider_health = get_provider_health(health_state, settings.provider)
     if provider_health and provider_health.get("state") in {
         "auth_error",
@@ -3551,8 +3559,8 @@ def execute_main(argv: list[str]) -> int:
                         set_provider_health(
                             health_state, settings.provider, entry
                         )
-                        if args.health_state:
-                            save_health_state(args.health_state, health_state)
+                        if effective_health_path:
+                            save_health_state(effective_health_path, health_state)
                         live_error_result = execution_failure_document(
                             task_id=args.task_id,
                             role_id=args.role,
@@ -3577,7 +3585,8 @@ def execute_main(argv: list[str]) -> int:
         if live_error_result is not None:
             result = live_error_result
         else:
-            models = merge_model_metadata(local_models, live_models)
+            effective_local = {} if settings.provider == "custom-only" and has_custom_providers else local_models
+            models = merge_model_metadata(effective_local, live_models)
             models, custom_providers, alias_to_key = merge_custom_and_native_models(
                 models, custom_store, include_host_native=False
             )
@@ -3596,7 +3605,7 @@ def execute_main(argv: list[str]) -> int:
                 task_id=args.task_id,
                 checkpoint_path=checkpoint_path,
                 health_state=health_state,
-                health_state_path=args.health_state,
+                health_state_path=effective_health_path,
                 max_attempts=args.max_attempts,
                 timeout=args.timeout,
                 max_output_tokens_cap=args.max_output_tokens,
@@ -3608,6 +3617,7 @@ def execute_main(argv: list[str]) -> int:
                 pool=eff_pool,
                 custom_providers=custom_providers,
                 alias_to_key=alias_to_key,
+                state_dir=custom_state_dir,
             )
 
     rendered = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
@@ -3931,7 +3941,13 @@ def route_main(argv: list[str]) -> int:
             base_url="http://127.0.0.1:1/v1",
             wire_api="responses",
         )
-    health_state = load_health_state(args.health_state)
+    route_state_dir = (
+        args.custom_models.expanduser().resolve(strict=False).parent
+        if args.custom_models is not None
+        else default_state_dir()
+    )
+    route_health_path = args.health_state or (None if args.offline else (route_state_dir / "router-health.json"))
+    health_state = load_health_state(route_health_path)
 
     live_models: dict[str, ModelInfo] | None = None
     live_error: str | None = None
@@ -3957,7 +3973,12 @@ def route_main(argv: list[str]) -> int:
                 provider_auth_blocked = True
             else:
                 live_error = redact_text(str(exc))
-    models = merge_model_metadata(local_models, live_models)
+    unconfigured_live_gateway = (
+        not args.offline
+        and settings.provider == "custom-only"
+        and (has_enabled_custom or include_native)
+    )
+    models = merge_model_metadata({} if unconfigured_live_gateway else local_models, live_models)
     models, _, _ = merge_custom_and_native_models(
         models,
         custom_store,

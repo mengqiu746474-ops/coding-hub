@@ -640,13 +640,22 @@ def _native_scope_open(
     return "" not in ended or allow_new_turn or parent is not None
 
 
-def _visible_project_path(path: str | os.PathLike[str]) -> bool:
+def _visible_project_path(
+    path: str | os.PathLike[str],
+    *,
+    _temp_root: Path | None = None,
+) -> bool:
     """Keep historical sandboxes and deleted projects out of the live view."""
     try:
-        candidate = Path(path).expanduser().resolve()
+        expanded = Path(path).expanduser()
+        # Short-circuit non-existent directories before Path.resolve() so Windows
+        # nt._getfinalpathname() is not invoked for hundreds of deleted sandbox rows.
+        if not expanded.is_dir():
+            return False
+        candidate = expanded.resolve()
         if not candidate.is_dir():
             return False
-        temporary = Path(tempfile.gettempdir()).expanduser().resolve()
+        temporary = _temp_root if _temp_root is not None else Path(tempfile.gettempdir()).expanduser().resolve()
         try:
             candidate.relative_to(temporary)
         except ValueError:
@@ -946,6 +955,62 @@ def native_event(payload: dict[str, Any], *, owner_pid: int | None = None) -> No
         return
 
 
+def _agent_snapshot_doc(
+    row: sqlite3.Row,
+    *,
+    state: str,
+    now_epoch: float,
+    end_iso: str | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build one sanitized agent snapshot entry shared by active and recently ended rows."""
+    meta = _metadata(row["metadata_json"])
+    routing = _route_fields(meta)
+    elapsed_ref = now_epoch
+    if end_iso:
+        try:
+            elapsed_ref = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            elapsed_ref = now_epoch
+    elapsed_sec = _elapsed_since_iso(row["started_at"], elapsed_ref)
+    silent_sec = _elapsed_since_iso(meta.get("lastProgressAt"), now_epoch) if state in {"active", "working", "running"} else None
+    phase = meta.get("phase")
+    stall = bool(end_iso is None and state in {"active", "working", "running"} and phase != "retrying" and silent_sec is not None and silent_sec >= STALL_SILENT_SECONDS)
+    agent_doc: dict[str, Any] = {
+        "leaseId": row["lease_id"], "source": row["source"], "agentId": row["agent_id"],
+        "model": row["model"], "project": row["project_path"], "role": row["role"],
+        "taskId": row["task_id"], "status": state, "pid": row["pid"],
+        "startedAt": row["started_at"], "heartbeatAt": row["heartbeat_at"],
+        "expiresAt": datetime.fromtimestamp(
+            row["expires_at"], tz=timezone.utc
+        ).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "harness": meta.get("harness") or (
+            "antigravity" if routing.get("routeSource") == "antigravity-host"
+            else "codex" if row["source"] == "native" else None
+        ),
+        **({"harnessName": meta["harnessName"]} if meta.get("harnessName") else {}),
+        "sessionId": meta.get("sessionId"), "turnId": meta.get("turnId"),
+        **{name: routing.get(name) for name in ROUTE_FIELDS},
+    }
+    if end_iso:
+        agent_doc["endedAt"] = end_iso
+    if phase:
+        agent_doc["phase"] = phase
+    if meta.get("phaseDetail"):
+        agent_doc["phaseDetail"] = meta["phaseDetail"]
+    for int_key in ("step", "maxSteps", "toolCount", "retryCount"):
+        if isinstance(meta.get(int_key), int):
+            agent_doc[int_key] = meta[int_key]
+    if elapsed_sec is not None:
+        agent_doc["elapsedSeconds"] = elapsed_sec
+    if silent_sec is not None:
+        agent_doc["silentSeconds"] = silent_sec
+        agent_doc["stallSuspected"] = stall
+    trail = _sanitize_runtime_trail(meta.get("recentActivity"))
+    if trail:
+        agent_doc["recentActivity"] = trail
+    return agent_doc, routing
+
+
 def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
     # Keep the existing keyword for callers. The writer's expiry is authoritative.
     del stale_after
@@ -953,13 +1018,31 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
     try:
         conn.execute("BEGIN")
         rows = conn.execute("SELECT * FROM agents WHERE ended_at IS NULL ORDER BY started_at").fetchall()
+        completed_rows = conn.execute(
+            """SELECT * FROM agents
+               WHERE ended_at IS NOT NULL
+                 AND source IN ('api', 'team', 'muse')
+                 AND role != 'team-controller'
+               ORDER BY COALESCE(ended_at, heartbeat_at) DESC
+               LIMIT 64"""
+        ).fetchall()
         turn_rows = conn.execute(
             """SELECT * FROM active_turns WHERE ended_at IS NULL
                ORDER BY heartbeat_at"""
         ).fetchall()
         projects = {}
+        try:
+            temp_root: Path | None = Path(tempfile.gettempdir()).expanduser().resolve()
+        except (OSError, ValueError):
+            temp_root = None
+        visible_cache: dict[str, bool] = {}
         for row in conn.execute("SELECT * FROM projects ORDER BY path"):
-            if not _visible_project_path(row["path"]):
+            raw_project_path = row["path"]
+            visible = visible_cache.get(raw_project_path)
+            if visible is None:
+                visible = _visible_project_path(raw_project_path, _temp_root=temp_root)
+                visible_cache[raw_project_path] = visible
+            if not visible:
                 continue
             try:
                 routes = json.loads(row["routes"])
@@ -1010,41 +1093,7 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
             if state in {"active", "working", "running"}:
                 active_sources.add("team")
             continue
-        meta = _metadata(row["metadata_json"])
-        routing = _route_fields(meta)
-        elapsed_sec = _elapsed_since_iso(row["started_at"], now_epoch)
-        silent_sec = _elapsed_since_iso(meta.get("lastProgressAt"), now_epoch) if state in {"active", "working", "running"} else None
-        phase = meta.get("phase")
-        stall = bool(fresh and state in {"active", "working", "running"} and phase != "retrying" and silent_sec is not None and silent_sec >= STALL_SILENT_SECONDS)
-        agent_doc: dict[str, Any] = {
-            "leaseId": row["lease_id"], "source": row["source"], "agentId": row["agent_id"],
-            "model": row["model"], "project": row["project_path"], "role": row["role"],
-            "taskId": row["task_id"], "status": state, "pid": row["pid"],
-            "startedAt": row["started_at"], "heartbeatAt": row["heartbeat_at"],
-            "expiresAt": datetime.fromtimestamp(row["expires_at"], tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-            "harness": meta.get("harness") or (
-                "antigravity" if routing.get("routeSource") == "antigravity-host"
-                else "codex" if row["source"] == "native" else None
-            ),
-            **({"harnessName": meta["harnessName"]} if meta.get("harnessName") else {}),
-            "sessionId": meta.get("sessionId"), "turnId": meta.get("turnId"),
-            **{name: routing.get(name) for name in ROUTE_FIELDS},
-        }
-        if phase:
-            agent_doc["phase"] = phase
-        if meta.get("phaseDetail"):
-            agent_doc["phaseDetail"] = meta["phaseDetail"]
-        for int_key in ("step", "maxSteps", "toolCount", "retryCount"):
-            if isinstance(meta.get(int_key), int):
-                agent_doc[int_key] = meta[int_key]
-        if elapsed_sec is not None:
-            agent_doc["elapsedSeconds"] = elapsed_sec
-        if silent_sec is not None:
-            agent_doc["silentSeconds"] = silent_sec
-            agent_doc["stallSuspected"] = stall
-        trail = _sanitize_runtime_trail(meta.get("recentActivity"))
-        if trail:
-            agent_doc["recentActivity"] = trail
+        agent_doc, routing = _agent_snapshot_doc(row, state=state, now_epoch=now_epoch)
         agents.append(agent_doc)
         if state in {"unknown", "waiting"}:
             counts[state] += 1
@@ -1160,10 +1209,52 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
     counts["activeProjects"] = active_project_count
     counts["activeTurns"] = len(active_turns)
 
+    recent_completed: list[dict[str, Any]] = []
+    for crow in completed_rows:
+        raw_proj = crow["project_path"]
+        if not raw_proj:
+            continue
+        proj_visible = visible_cache.get(raw_proj)
+        if proj_visible is None:
+            proj_visible = _visible_project_path(raw_proj, _temp_root=temp_root)
+            visible_cache[raw_proj] = proj_visible
+        if not proj_visible:
+            continue
+        end_iso = crow["ended_at"] or crow["heartbeat_at"]
+        if not end_iso:
+            continue
+        try:
+            age_sec = now_epoch - datetime.fromisoformat(end_iso.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+        if age_sec < -60 or age_sec > 3600:
+            continue
+        c_doc, _ = _agent_snapshot_doc(
+            crow,
+            state=crow["status"] or "completed",
+            now_epoch=now_epoch,
+            end_iso=end_iso,
+        )
+        c_doc["taskTitle"] = f"路由任务 · {crow['task_id'] or crow['agent_id']}"
+        recent_completed.append(c_doc)
+        if len(recent_completed) >= 12:
+            break
+
+    # Attach finished routed-model calls to their project in the tree (latest attempt per task wins).
+    active_ids = {(a.get("source"), a.get("agentId")) for a in agents}
+    tree_completed: list[dict[str, Any]] = []
+    seen_completed: set[tuple[Any, Any]] = set()
+    for c_doc in recent_completed:
+        key = (c_doc.get("source"), c_doc.get("agentId"))
+        if key in active_ids or key in seen_completed:
+            continue
+        seen_completed.add(key)
+        tree_completed.append(c_doc)
+
     try:
         tree_result = build_project_tree(
             runtime_projects=projects,
-            runtime_agents=agents,
+            runtime_agents=agents + tree_completed,
             runtime_turns=active_turns,
         )
     except Exception:
@@ -1176,6 +1267,7 @@ def snapshot(*, stale_after: float = DEFAULT_LEASE_SECONDS) -> dict[str, Any]:
         "activeTurns": len(active_turns),
         "counts": counts,
         "agents": agents,
+        "recentCompletedAgents": recent_completed,
         "activeTurnDetails": active_turns,
         "teamRuns": team_runs,
         "projects": list(projects.values()),

@@ -9,11 +9,13 @@ const routerRelativePath = path.join('skills', 'task-model-routing', 'scripts', 
 const windows = process.platform === 'win32';
 const protocols = ['openai', 'openai-responses', 'anthropic', 'gemini'];
 const pools = ['auto', 'custom', 'local', 'local-gateway', 'host-native'];
+const executePools = ['auto', 'custom', 'local', 'local-gateway'];
 const roles = ['manager', 'team_leader', 'coding_implementer', 'coding_investigator', 'coding_reviewer', 'fast_worker', 'visual_planner'];
 const rolePattern = /^[a-z0-9_,-]{1,120}$/;
 const providerIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const safeModelPattern = /^[A-Za-z0-9._:/-]{1,120}$/;
+const taskIdPattern = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/;
 
 // Only messages constructed here, never child stderr or arbitrary exception text,
 // are suitable for returning to a client.
@@ -29,6 +31,25 @@ function isFile(filename) {
   } catch {
     return false;
   }
+}
+
+function isDir(dirname) {
+  try {
+    return fs.statSync(dirname).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function resolveProjectDir(rawProject) {
+  if (typeof rawProject === 'string' && rawProject.trim()) {
+    const resolved = path.resolve(rawProject.trim());
+    if (!isDir(resolved)) throw new PublicError('Target project directory does not exist.');
+    return resolved;
+  }
+  const cwd = process.cwd();
+  if (isDir(cwd)) return cwd;
+  return resolveHubRoot();
 }
 
 export function resolvePluginRoot() {
@@ -116,6 +137,20 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'coding_hub_route', description: '按当前自定义模型配置、实时网关或离线目录预览角色路由；有自定义 API 时默认混合分配，无自定义 API 时默认分配本地模型。',
     inputSchema: objectSchema({ role: { type: 'string', pattern: rolePattern.source }, pool: poolSchema, includeHostNative: booleanSchema, offline: booleanSchema }),
+  },
+  {
+    name: 'coding_hub_execute',
+    description: '直接通过任务路由器（model-router.py execute）把分析、编码提案、审查或问答子任务派发给当前路由选中的模型执行（自动读取 custom-models.json 与本机加密凭据库），并向控制中心实时上报子代理与模型活动；仅发送明确非敏感文本。',
+    inputSchema: objectSchema({
+      role: { type: 'string', enum: roles },
+      prompt: { type: 'string', minLength: 1, maxLength: 32000 },
+      project: { type: 'string', minLength: 1, maxLength: 500 },
+      taskId: { type: 'string', pattern: taskIdPattern.source },
+      pool: { type: 'string', enum: executePools },
+      maxAttempts: { type: 'integer', minimum: 1, maximum: 6 },
+      maxOutputTokens: { type: 'integer', minimum: 64, maximum: 16000 },
+      timeout: { type: 'integer', minimum: 5, maximum: 180 },
+    }, ['role', 'prompt']),
   },
   { name: 'coding_hub_sync_powertools', description: '将本机 Agy Powertools 中已配置的自定义供应商同步到 custom-models.json（只引用 ID，不落盘明文密钥）。', inputSchema: objectSchema() },
   {
@@ -205,6 +240,16 @@ function routerArgs(name, args) {
       if (args.includeHostNative) flags.push('--include-host-native');
       return flags;
     }
+    case 'coding_hub_execute': {
+      const projectDir = resolveProjectDir(args.project);
+      const taskId = args.taskId ?? `mcp_${args.role}_${Date.now().toString(36)}`;
+      const flags = ['execute', '--role', args.role, '--prompt', args.prompt, '--project', projectDir, '--task-id', taskId];
+      if (args.pool !== undefined) flags.push('--pool', args.pool);
+      if (args.maxAttempts !== undefined) flags.push('--max-attempts', String(args.maxAttempts));
+      if (args.maxOutputTokens !== undefined) flags.push('--max-output-tokens', String(args.maxOutputTokens));
+      if (args.timeout !== undefined) flags.push('--timeout', String(args.timeout));
+      return flags;
+    }
     case 'coding_hub_set_split_policy': {
       const flags = ['custom-models', 'set-split'];
       if (args.defaultPool !== undefined) flags.push('--default-pool', args.defaultPool);
@@ -255,25 +300,30 @@ async function callTool(name, args) {
     const cwd = resolveHubRoot();
     const python = resolvePython();
     const argv = [...python.args, '-B', path.join(cwd, routerRelativePath), ...flags];
+    const execTimeoutMs = name === 'coding_hub_execute' ? Math.min(200000, ((args.timeout ?? 60) * 1000) + 15000) : 25000;
     const { error, stdout } = await new Promise(resolve => {
       const child = execFile(python.command, argv, {
-        cwd, shell: false, windowsHide: true, encoding: 'utf8', timeout: 25000, maxBuffer: 4 * 1024 * 1024,
+        cwd, shell: false, windowsHide: true, encoding: 'utf8', timeout: execTimeoutMs, maxBuffer: 4 * 1024 * 1024,
       }, (error, stdout) => resolve({ error, stdout }));
       child.stdin?.end();
     });
     const route = name === 'coding_hub_route';
-    if (error) {
-      if (error.killed || error.signal) throw new PublicError('Model router timed out or was terminated.');
-      if (!(route && error.code === 2)) {
-        throw new PublicError(Number.isInteger(error.code) ? `Model router exited with code ${error.code}.` : 'Unable to execute the model router or capture its output.');
-      }
-    }
+    const execute = name === 'coding_hub_execute';
     const text = stdout.trim();
     let parsed;
     try {
       parsed = JSON.parse(text);
     } catch {
       if (route) throw new PublicError('Model router did not return valid route JSON.');
+    }
+    if (error) {
+      if (error.killed || error.signal) throw new PublicError('Model router timed out or was terminated.');
+      if (execute && isRecord(parsed)) {
+        return toolResult(text, parsed.status !== 'succeeded', parsed);
+      }
+      if (!(route && error.code === 2)) {
+        throw new PublicError(Number.isInteger(error.code) ? `Model router exited with code ${error.code}.` : 'Unable to execute the model router or capture its output.');
+      }
     }
     return toolResult(text, false, parsed);
   } catch (error) {

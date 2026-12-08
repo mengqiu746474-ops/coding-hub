@@ -15,6 +15,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -71,6 +72,39 @@ def _nonneg_int(value: Any, *, maximum: int = 10_000_000) -> int | None:
     return ival if 0 <= ival <= maximum else None
 
 
+def _sanitize_title(raw: Any, *, fallback: str = "") -> str:
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text or not text.isprintable():
+        return fallback
+    low = text.lower()
+    if "@" in text or "sk-" in low or "bearer " in low:
+        return fallback
+    return text[:120]
+
+
+_TS_FRAC_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _parse_iso_epoch(raw: Any) -> float | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = _TS_FRAC_RE.sub(r"\1", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
 def _sanitize_activity(raw: Any) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
@@ -106,7 +140,7 @@ def _find_hub_scripts_dir() -> Path | None:
                 candidates.append(Path(data["hubRoot"]).expanduser())
         except (OSError, ValueError):
             pass
-    for root in candidates:
+    for root in [*candidates, Path(__file__).resolve().parents[3]]:
         sdir = root / "skills" / "task-model-routing" / "scripts"
         if (sdir / "host_state.py").is_file():
             return sdir.resolve()
@@ -152,14 +186,28 @@ def _antigravity_config_dir() -> Path:
     return Path.home() / ".gemini" / "config"
 
 
+_RUNNING_CACHE: tuple[float, tuple[bool, bool]] | None = None
+_RUNNING_CACHE_TTL_SECONDS = 5.0
+
+
 def _antigravity_running() -> tuple[bool, bool]:
     """Return (running, installed) across Windows, macOS, and Linux."""
+    global _RUNNING_CACHE
     config_dir = _antigravity_config_dir()
     installed = config_dir.is_dir() or (Path.home() / ".gemini" / "antigravity").is_dir()
     tokens = ("antigravity", "language_server_windows", "language_server_macos", "language_server_linux")
 
     if os.environ.get("ANTIGRAVITY_LS_ADDRESS") or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"):
         return True, True
+
+    now_m = time.monotonic()
+    if _RUNNING_CACHE is not None and (now_m - _RUNNING_CACHE[0]) < _RUNNING_CACHE_TTL_SECONDS:
+        return _RUNNING_CACHE[1]
+
+    def _cache(result: tuple[bool, bool]) -> tuple[bool, bool]:
+        global _RUNNING_CACHE
+        _RUNNING_CACHE = (time.monotonic(), result)
+        return result
 
     try:
         if os.name == "nt":
@@ -176,8 +224,8 @@ def _antigravity_running() -> tuple[bool, bool]:
             for line in res.stdout.decode("utf-8", errors="ignore").splitlines():
                 low = line.lower()
                 if any(tok in low for tok in tokens):
-                    return True, True
-            return False, installed
+                    return _cache((True, True))
+            return _cache((False, installed))
 
         res = subprocess.run(
             ["ps", "-A", "-o", "comm="],
@@ -190,8 +238,8 @@ def _antigravity_running() -> tuple[bool, bool]:
         for line in res.stdout.decode("utf-8", errors="ignore").splitlines():
             low = line.strip().lower()
             if any(tok in low for tok in tokens):
-                return True, True
-        return False, installed
+                return _cache((True, True))
+        return _cache((False, installed))
     except Exception:
         return False, installed
 
@@ -402,14 +450,121 @@ def read_worker_threads(config_dir: Path, projects: list[dict[str, str]], now: f
     return result
 
 
+def read_hook_model_history(state_dir: Path, now: float) -> dict[str, dict[str, Any]]:
+    """Read latest observed model per Antigravity conversation without extending turn leases."""
+    db_path = state_dir / HOOK_EVENT_DB
+    if db_path.is_symlink() or not db_path.is_file():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.3)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """
+                SELECT conversation_id, model, cwd, observed_at
+                  FROM ag_turns
+                 WHERE observed_at > ? AND observed_at <= ?
+                 ORDER BY observed_at DESC
+                 LIMIT 300
+                """,
+                (now - WORKER_RECENT_SECONDS, now),
+            ).fetchall()
+            for r in rows:
+                cid = str(r["conversation_id"] or "").strip()[:256]
+                if not cid or cid in out:
+                    continue
+                model = str(r["model"] or "").strip()[:256]
+                if not model:
+                    continue
+                out[cid] = {
+                    "model": model,
+                    "cwd": str(r["cwd"] or ""),
+                    "observedAt": float(r["observed_at"]),
+                }
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def read_conversation_summaries(
+    config_dir: Path, projects: list[dict[str, str]], now: float,
+) -> dict[str, dict[str, Any]]:
+    """Read only allowlisted Antigravity session metadata (never chat bodies or previews)."""
+    db_path = config_dir.parent / "antigravity" / "conversation_summaries.db"
+    if db_path.is_symlink() or not db_path.is_file():
+        return {}
+    known_pids = {p["id"] for p in projects if p.get("id")}
+    by_norm = {_norm_path(p["path"]): p["id"] for p in projects if p.get("path")}
+    entries: dict[str, dict[str, Any]] = {}
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0.3)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """
+                SELECT conversation_id, title, workspace_uris, status, project_id,
+                       agent_name, parent_conversation_id, not_fully_idle, killed,
+                       last_modified_time
+                  FROM conversation_summaries
+                 ORDER BY last_modified_time DESC
+                 LIMIT 200
+                """
+            ).fetchall()
+            for r in rows:
+                cid = str(r["conversation_id"] or "").strip()[:256]
+                if not cid or cid in entries:
+                    continue
+                raw_pid = str(r["project_id"] or "").strip()[:256]
+                resolved_pid = raw_pid if raw_pid in known_pids else None
+                if resolved_pid is None and isinstance(r["workspace_uris"], str) and r["workspace_uris"].strip().startswith("["):
+                    try:
+                        uris = json.loads(r["workspace_uris"])
+                    except ValueError:
+                        uris = []
+                    if isinstance(uris, list):
+                        for u in uris:
+                            if isinstance(u, str) and u:
+                                resolved_pid = _match_project_id(_uri_to_path(u), by_norm)
+                                if resolved_pid:
+                                    break
+                killed = bool(r["killed"])
+                status_str = str(r["status"] or "")
+                running = (not killed) and (status_str == "CASCADE_RUN_STATUS_RUNNING" or bool(r["not_fully_idle"]))
+                modified_ts = _parse_iso_epoch(r["last_modified_time"])
+                parent_id = str(r["parent_conversation_id"] or "").strip()[:256]
+                if parent_id == cid:
+                    parent_id = ""
+                agent_name = _sanitize_title(r["agent_name"])
+                title = _sanitize_title(r["title"])
+                entries[cid] = {
+                    "id": cid,
+                    "projectId": resolved_pid,
+                    "title": title,
+                    "agentName": agent_name,
+                    "parentId": parent_id,
+                    "running": running,
+                    "modifiedTs": modified_ts,
+                }
+    except sqlite3.Error:
+        return {}
+    return entries
+
+
 def read_hook_threads(
     state_dir: Path, projects: list[dict[str, str]], now: float, *,
     keep_parent_ids=(), active_parent_ids=(),
+    summaries: dict[str, dict[str, Any]] | None = None,
+    active_summary_ids=(),
 ) -> list[dict[str, Any]]:
     db_path = state_dir / HOOK_EVENT_DB
     if not db_path.is_file():
         return []
     by_norm = {_norm_path(p["path"]): p["id"] for p in projects if p.get("path")}
+    summaries = summaries or {}
+    active_summary_set = set(active_summary_ids)
     threads: list[dict[str, Any]] = []
     try:
         uri = db_path.resolve().as_uri() + "?mode=ro"
@@ -426,7 +581,7 @@ def read_hook_threads(
                 """,
                 (now - EVENT_LEASE_SECONDS, now),
             ).fetchall()
-            keep = tuple(set(keep_parent_ids))
+            keep = tuple(set(keep_parent_ids) | active_summary_set)
             if keep:
                 placeholders = ",".join("?" for _ in keep)
                 rows += db.execute(
@@ -436,17 +591,26 @@ def read_hook_threads(
                     (*keep, now - WORKER_RECENT_SECONDS, now - EVENT_LEASE_SECONDS),
                 ).fetchall()
             for r in rows:
-                proj_id = _match_project_id(r["cwd"] or "", by_norm)
-                status = r["status"] if r["status"] in {"working", "idle", "active", "waiting", "unknown"} else "unknown"
-                if r["observed_at"] <= now - EVENT_LEASE_SECONDS:
-                    status = "working" if r["conversation_id"] in active_parent_ids else "idle"
-                model = r["model"]
                 cid = str(r["conversation_id"])[:256]
+                summary = summaries.get(cid)
+                if summary and summary.get("parentId"):
+                    # Subagents are emitted as child worker threads under their parent conversation.
+                    continue
+                proj_id = _match_project_id(r["cwd"] or "", by_norm) or (summary.get("projectId") if summary else None)
+                status = r["status"] if r["status"] in {"working", "idle", "active", "waiting", "unknown"} else "unknown"
+                if cid in active_parent_ids:
+                    status = "working"
+                elif r["observed_at"] <= now - EVENT_LEASE_SECONDS:
+                    status = "working" if cid in active_summary_set else "idle"
+                elif cid in active_summary_set and status == "unknown":
+                    status = "working"
+                model = r["model"]
                 obs_iso = _iso_utc(r["observed_at"])
+                title = (summary.get("title") if summary and summary.get("title") else None) or f"Antigravity {str(r['conversation_id'])[:8]}"
                 hook_doc: dict[str, Any] = {
                     "id": cid,
                     "projectId": proj_id,
-                    "title": f"Antigravity {str(r['conversation_id'])[:8]}",
+                    "title": title,
                     "status": status,
                     "model": str(model)[:256] if model else None,
                     "modelSource": "hook-event" if model else None,
@@ -485,30 +649,109 @@ def build_snapshot(state_dir: Path, config_dir: Path | None = None, *, now_ts: f
 
     projects = read_projects(cfg)
     worker_threads = read_worker_threads(cfg, projects, now)
-    keep_parent_ids = {t["parentThreadId"] for t in worker_threads}
-    active_parent_ids = {t["parentThreadId"] for t in worker_threads if t["status"] in ACTIVE_WORKER_STATUSES}
+    summaries = read_conversation_summaries(cfg, projects, now)
+    hook_models = read_hook_model_history(state_dir, now)
+
+    seen_worker_ids = {t["id"] for t in worker_threads}
+    native_subagents: list[dict[str, Any]] = []
+    for cid, entry in summaries.items():
+        parent_id = entry.get("parentId") or ""
+        if not parent_id or cid in seen_worker_ids:
+            continue
+        mod_ts = entry.get("modifiedTs")
+        is_running = bool(running and entry.get("running") and (mod_ts is None or 0 <= (now - mod_ts) <= 3600.0))
+        if not is_running and (mod_ts is None or (now - mod_ts) > WORKER_RECENT_SECONDS):
+            continue
+        hm = hook_models.get(cid)
+        model = hm["model"] if hm else None
+        agent_label = entry.get("agentName") or entry.get("title") or f"Antigravity {cid[:8]}"
+        child_doc: dict[str, Any] = {
+            "id": cid,
+            "parentThreadId": parent_id,
+            "projectId": entry.get("projectId"),
+            "title": agent_label[:1024],
+            "agentName": (entry.get("agentName") or cid[:8])[:256],
+            "role": (entry.get("agentName") or "Antigravity 子代理")[:256],
+            "model": model,
+            "modelSource": "hook-event" if model else None,
+            "status": "working" if is_running else "completed",
+        }
+        if is_running:
+            child_doc["phase"] = "running"
+        updated_iso = _iso_utc(hm["observedAt"] if hm else mod_ts)
+        if updated_iso:
+            child_doc["updatedAt"] = updated_iso
+        native_subagents.append(child_doc)
+
+    all_children = worker_threads + native_subagents
+    keep_parent_ids = {t["parentThreadId"] for t in all_children}
+    active_parent_ids = {t["parentThreadId"] for t in all_children if t["status"] in ACTIVE_WORKER_STATUSES}
+    active_summary_parents = {
+        cid
+        for cid, entry in summaries.items()
+        if not entry.get("parentId")
+        and running
+        and entry.get("running")
+        and (entry.get("modifiedTs") is None or 0 <= (now - entry["modifiedTs"]) <= 3600.0)
+    }
+
     hook_threads = read_hook_threads(
-        state_dir, projects, now, keep_parent_ids=keep_parent_ids, active_parent_ids=active_parent_ids,
+        state_dir, projects, now,
+        keep_parent_ids=keep_parent_ids,
+        active_parent_ids=active_parent_ids,
+        summaries=summaries,
+        active_summary_ids=active_summary_parents,
     )
     parents = {t["id"] for t in hook_threads}
     fallback_threads = []
-    for worker in worker_threads:
+    for cid in sorted(active_summary_parents):
+        if cid in parents:
+            continue
+        parents.add(cid)
+        entry = summaries[cid]
+        hm = hook_models.get(cid)
+        model = hm["model"] if hm else None
+        fallback_doc: dict[str, Any] = {
+            "id": cid,
+            "projectId": entry.get("projectId"),
+            "title": entry.get("title") or f"Antigravity {cid[:8]}",
+            "status": "working",
+        }
+        if model:
+            fallback_doc["model"] = model
+            fallback_doc["modelSource"] = "hook-event"
+        fallback_doc["phase"] = "subagent" if cid in active_parent_ids else "thinking"
+        updated_iso = _iso_utc(hm["observedAt"] if hm else entry.get("modifiedTs"))
+        if updated_iso:
+            fallback_doc["updatedAt"] = updated_iso
+        fallback_threads.append(fallback_doc)
+
+    for worker in all_children:
         pid = worker["parentThreadId"]
         if pid not in parents:
             parents.add(pid)
-            fallback_threads.append({
-                "id": pid, "projectId": worker["projectId"],
-                "title": f"Antigravity {pid[:8]}",
-                "status": "working" if pid in active_parent_ids else "idle",
-            })
+            entry = summaries.get(pid)
+            hm = hook_models.get(pid)
+            model = hm["model"] if hm else None
+            fallback_doc = {
+                "id": pid,
+                "projectId": worker["projectId"] or (entry.get("projectId") if entry else None),
+                "title": (entry.get("title") if entry and entry.get("title") else None) or f"Antigravity {pid[:8]}",
+                "status": "working" if (pid in active_parent_ids or pid in active_summary_parents) else "idle",
+            }
+            if model:
+                fallback_doc["model"] = model
+                fallback_doc["modelSource"] = "hook-event"
+            fallback_threads.append(fallback_doc)
+
     threads, seen = [], set()
-    for thread in hook_threads + fallback_threads + worker_threads:
+    for thread in hook_threads + fallback_threads + all_children:
         if thread["id"] not in seen:
             seen.add(thread["id"])
             threads.append(thread)
         if len(threads) == 500:
             break
-    if not running and not hook_threads and not worker_threads:
+    if not running and not hook_threads and not all_children:
         return {
             "harness": HARNESS,
             "availability": "not-running",

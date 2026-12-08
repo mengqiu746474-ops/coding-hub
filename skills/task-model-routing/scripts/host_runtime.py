@@ -297,7 +297,11 @@ def merge_host_state(data: dict[str, Any], feeds: list[dict[str, Any]]) -> dict[
                 if observe(chat, thread):
                     if thread.get("title"):
                         chat["title"] = thread["title"]
-                elif thread.get("title") and (not chat.get("title") or str(chat["title"]).startswith("未命名")):
+                elif thread.get("title") and (
+                    not chat.get("title") or str(chat["title"]).startswith(("未命名", "Antigravity "))
+                ):
+                    chat["title"] = thread["title"]
+                if thread.get("title") and str(chat.get("title", "")).startswith("Antigravity "):
                     chat["title"] = thread["title"]
                 matching = [t for t in turns if turn_matches(t, thread_id)]
                 preserved = [t for t in matching if newer_event(t)]
@@ -311,6 +315,8 @@ def merge_host_state(data: dict[str, Any], feeds: list[dict[str, Any]]) -> dict[
                 if fresh and not preserved:
                     if thread["status"] in ACTIVE:
                         turn = {"sessionId": thread["id"], "project": node.get("path"), "projectId": node.get("id")}
+                        if thread.get("title"):
+                            turn["title"] = thread["title"]
                         observe(turn, thread)
                         turns.append(turn)
 

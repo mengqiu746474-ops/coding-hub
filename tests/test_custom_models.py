@@ -668,6 +668,22 @@ const response = (ok, payload) => ({ ok, status: ok ? 200 : 500, json: async () 
   assert.ok(saveCall);
   assert.ok(!saveCall.options.body.includes('sk-ephemeral-ui-secret-99'));
   assert.equal(element('custom-provider-apikey').value, '');
+
+  // When save-secret checkbox is checked, config saves secret-free first, then posts /api/custom-models/provider-secret.
+  posts.length = 0;
+  element('custom-provider-id').value = 'manual-vault';
+  element('custom-provider-name').value = 'Manual Vault';
+  element('custom-provider-apikey').value = 'sk-persist-vault-secret-77';
+  element('custom-provider-save-secret').checked = true;
+  await run("submitCustomProvider({ preventDefault() {} })");
+  const vaultConfigCall = posts.find(p => p.url === '/api/custom-models');
+  const vaultSecretCall = posts.find(p => p.url === '/api/custom-models/provider-secret');
+  assert.ok(vaultConfigCall);
+  assert.ok(vaultSecretCall);
+  assert.ok(!vaultConfigCall.options.body.includes('sk-persist-vault-secret-77'));
+  assert.equal(JSON.parse(vaultSecretCall.options.body).providerId, 'manual-vault');
+  assert.equal(JSON.parse(vaultSecretCall.options.body).apiKey, 'sk-persist-vault-secret-77');
+  assert.equal(element('custom-provider-apikey').value, '');
 })();
 '''
         proc = subprocess.run(["node", "-e", script, str(ROOT / "control-center")], capture_output=True, text=True, encoding="utf-8", check=False)
@@ -923,6 +939,225 @@ const response = (ok, payload) => ({ ok, status: ok ? 200 : 500, json: async () 
             "customModels": [{"id": "standalone-m", "providerId": "p1", "enabled": True}],
         }, None)
         self.assertEqual(summary["enabledModels"], 4)
+
+    def test_live_route_skips_unconfigured_local_gateway_and_uses_custom_and_host_native(self):
+        codex_home = self.root / "codex_no_gw"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text('model_provider = "openai"\n', encoding="utf-8")
+        (codex_home / "cockpit-model-catalog.json").write_text(
+            json.dumps({"models": [{"id": "deepseek-v4-pro", "context_window": 256000, "supports_tools": True}]}),
+            encoding="utf-8",
+        )
+        custom_models.save_store(self.state, {
+            "schemaVersion": 1,
+            "splitPolicy": {"includeHostNative": True, "defaultPool": "auto", "rolePools": {}},
+            "providers": [{
+                "id": "api",
+                "name": "Custom API",
+                "source": "manual",
+                "protocol": "openai",
+                "baseUrl": "http://127.0.0.1:18080/v1",
+                "enabled": True,
+                "models": ["gpt-6.1-sol", "deepseek-v4-pro"],
+            }],
+            "customModels": [],
+        })
+        env = os.environ.copy()
+        env["CODING_HUB_STATE_DIR"] = str(self.state)
+        env["CODEX_HOME"] = str(codex_home)
+        env["HOME"] = str(self.root / "empty_home")
+        env["USERPROFILE"] = str(self.root / "empty_home")
+        out_path = self.root / "live_route.json"
+        code = router.main([
+            "route", "--dry-run", "--format", "json", "--output", str(out_path), "--quiet",
+        ]) if False else None
+        del code
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS / "model-router.py"), "route", "--dry-run", "--format", "json"],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=20, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["pools"]["localGateway"], 0)
+        self.assertEqual(doc["roles"]["coding_implementer"]["selected"]["pool"], "custom")
+        self.assertIn(
+            doc["roles"]["coding_reviewer"]["selected"]["channel"],
+            {"custom:api", "host-native"},
+        )
+
+    def test_local_encrypted_vault_persists_secret_outside_store_and_executes_without_env(self):
+        srv_up = http.server.HTTPServer(("127.0.0.1", 0), MockCustomProtocolHandler)
+        srv_up.calls = []
+        srv_up.required_token = "sk-vault-cross-host-2026"
+        up_port = srv_up.server_address[1]
+        th_up = threading.Thread(target=srv_up.serve_forever, daemon=True)
+        th_up.start()
+        self.addCleanup(th_up.join, 2)
+        self.addCleanup(srv_up.server_close)
+        self.addCleanup(srv_up.shutdown)
+
+        base_url = f"http://127.0.0.1:{up_port}/v1"
+        saved = custom_models.save_store(self.state, {
+            "schemaVersion": 1,
+            "splitPolicy": {"includeHostNative": True, "defaultPool": "custom", "rolePools": {}},
+            "providers": [{
+                "id": "api-vault",
+                "name": "Local Vault Pool",
+                "source": "manual",
+                "protocol": "openai",
+                "baseUrl": base_url,
+                "enabled": True,
+                "models": ["gpt-6.2-astra", "upstream-sync-coder"],
+            }],
+            "customModels": [],
+        })
+        doc_before = custom_models.document(self.state, store=saved)
+        self.assertFalse(doc_before["store"]["providers"][0]["hasLocalSecret"])
+        self.assertFalse(doc_before["store"]["providers"][0]["hasApiKey"])
+
+        # Saving via vault stores DPAPI/0600 encrypted blob only in SECRETS_FILE, never in custom-models.json.
+        self.assertTrue(custom_models.save_provider_secret(self.state, "api-vault", "sk-vault-cross-host-2026"))
+        raw_store = (self.state / custom_models.STORE_FILE).read_text(encoding="utf-8")
+        raw_secrets = (self.state / custom_models.SECRETS_FILE).read_text(encoding="utf-8")
+        self.assertNotIn("sk-vault-cross-host-2026", raw_store)
+        self.assertNotIn("sk-vault-cross-host-2026", raw_secrets)
+        parsed_secrets = json.loads(raw_secrets)
+        expected_prefix = "dpapi:" if os.name == "nt" else "posix0600:"
+        self.assertTrue(parsed_secrets["secrets"]["api-vault"].startswith(expected_prefix))
+
+        doc_after = custom_models.document(self.state)
+        self.assertNotIn("sk-vault-cross-host-2026", json.dumps(doc_after, ensure_ascii=False))
+        prov_after = doc_after["store"]["providers"][0]
+        self.assertTrue(prov_after["hasLocalSecret"])
+        self.assertTrue(prov_after["hasApiKey"])
+        self.assertEqual(prov_after["credentialSource"], "local-vault")
+
+        # Connection test + live execution work without env vars or Powertools.
+        test_res = custom_models.test_provider_connection(self.state, {"providerId": "api-vault"})
+        self.assertTrue(test_res["ok"], test_res)
+        self.assertTrue(test_res["inferenceOk"], test_res)
+        self.assertEqual(test_res["credentialSource"], "local-vault")
+
+        text, issue, _, _ = custom_models.execute_custom_provider_call(
+            saved["providers"][0],
+            upstream_model="upstream-sync-coder",
+            prompt="hello vault",
+            max_output_tokens=64,
+            reasoning_effort=None,
+            timeout=5.0,
+            router_module=router,
+            state_dir=self.state,
+        )
+        self.assertIsNone(issue)
+        self.assertTrue(text)
+
+        # Deleting the provider from custom-models.json prunes its encrypted secret automatically.
+        custom_models.save_store(self.state, custom_models.default_store())
+        self.assertFalse(custom_models.has_saved_secret(self.state, "api-vault"))
+        self.assertFalse((self.state / custom_models.SECRETS_FILE).exists())
+
+    def test_custom_only_execute_skips_phantom_catalog_and_persists_400_health(self):
+        called_models: list[str] = []
+
+        class SplitCompatHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    length = int(self.headers.get("Content-Length") or "0")
+                    body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    mid = body.get("model")
+                    called_models.append(mid)
+                    if mid == "gpt-6.2-astra":
+                        raw = json.dumps({"error": {"message": "The 'gpt-6.2-astra' model is not supported"}}).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    raw = json.dumps({
+                        "model": mid,
+                        "choices": [{"message": {"content": "COMPAT_OK"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SplitCompatHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 2)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        codex_home = self.root / "codex_phantom"
+        codex_home.mkdir()
+        (codex_home / "config.toml").write_text('model_provider = "openai"\n', encoding="utf-8")
+        # Phantom catalog snapshot entry shares the same gpt-6.2-astra name as the custom model.
+        (codex_home / "model-catalog-snapshot.json").write_text(
+            json.dumps({"models": [{"id": "gpt-6.2-astra", "context_window": 272000, "supports_tools": True}]}),
+            encoding="utf-8",
+        )
+        proj = self.root / "proj_compat"
+        proj.mkdir()
+        custom_models.save_store(self.state, {
+            "schemaVersion": 1,
+            "splitPolicy": {"includeHostNative": False, "defaultPool": "auto", "rolePools": {}},
+            "providers": [{
+                "id": "api",
+                "name": "Compat API",
+                "source": "manual",
+                "protocol": "openai",
+                "baseUrl": f"http://127.0.0.1:{port}/v1",
+                "enabled": True,
+                "models": ["gpt-6.2-astra", "deepseek-v4-pro"],
+            }],
+            "customModels": [],
+        })
+        self.assertTrue(custom_models.save_provider_secret(self.state, "api", "sk-compat-123"))
+
+        env = os.environ.copy()
+        env["CODING_HUB_STATE_DIR"] = str(self.state)
+        env["CODEX_HOME"] = str(codex_home)
+        env["HOME"] = str(self.root / "empty_home")
+        env["USERPROFILE"] = str(self.root / "empty_home")
+
+        # First execution tries gpt-6.2-astra (400), skips phantom 127.0.0.1:1 duplicate, and hits deepseek-v4-pro directly.
+        p1 = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS / "model-router.py"), "execute",
+                "--role", "coding_implementer", "--prompt", "OK", "--project", str(proj), "--task-id", "compat1",
+            ],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=20, check=False,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr or p1.stdout)
+        res1 = json.loads(p1.stdout)
+        self.assertEqual([a["model"] for a in res1["attempts"]], ["gpt-6.2-astra", "deepseek-v4-pro"])
+        self.assertEqual([a["provider"] for a in res1["attempts"]], ["api", "api"])
+        self.assertTrue((self.state / "router-health.json").is_file())
+
+        # Second execution reads persisted 400 incompatibility and picks deepseek-v4-pro on attempt 1.
+        called_models.clear()
+        p2 = subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPTS / "model-router.py"), "execute",
+                "--role", "coding_implementer", "--prompt", "OK", "--project", str(proj), "--task-id", "compat2",
+            ],
+            capture_output=True, text=True, encoding="utf-8", env=env, timeout=20, check=False,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stderr or p2.stdout)
+        res2 = json.loads(p2.stdout)
+        self.assertEqual([a["model"] for a in res2["attempts"]], ["deepseek-v4-pro"])
+        self.assertEqual(called_models, ["deepseek-v4-pro"])
 
 
 if __name__ == "__main__":
