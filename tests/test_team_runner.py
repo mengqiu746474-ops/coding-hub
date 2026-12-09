@@ -949,6 +949,162 @@ class TeamRunnerTest(unittest.TestCase):
         # Round 1 used recovered seat-a cleanly without silent fallback masking!
         self.assertIn("seat-a", [v["model"] for v in final_real["tasks"]["review"]["council"]["votes"]])
 
+    def test_parallel_disjoint_tasks_and_council_seats_run_concurrently(self):
+        import threading
+
+        team.load_extension("review_settings").save(self.runtime, {
+            "mode": "auto", "model": None,
+            "council": {"enabled": True, "selectionMode": "auto", "seatCount": 3, "trigger": "immediate", "passRule": "majority", "seats": []},
+        })
+        plan_par = {
+            "schemaVersion": 1,
+            "project": str(self.project),
+            "taskId": "parallel-disjoint",
+            "goal": "Parallel implementation and parallel council",
+            "tasks": [
+                {
+                    "id": "impl_a", "kind": "implement", "role": "coding_implementer",
+                    "goal": "Update a.py", "dependsOn": [], "inputFiles": ["requirements.md"],
+                    "ownedFiles": ["a.py"], "checks": [[sys.executable, "-c", "print('ok-a')"]],
+                },
+                {
+                    "id": "impl_b", "kind": "implement", "role": "coding_implementer",
+                    "goal": "Update b.py", "dependsOn": [], "inputFiles": ["requirements.md"],
+                    "ownedFiles": ["b.py"], "checks": [[sys.executable, "-c", "print('ok-b')"]],
+                },
+                {
+                    "id": "review", "kind": "review", "role": "coding_reviewer",
+                    "goal": "Review a and b", "dependsOn": ["impl_a", "impl_b"],
+                    "inputFiles": ["a.py", "b.py"], "ownedFiles": [], "checks": [],
+                },
+            ],
+        }
+        state_par = self.project / ".task" / "parallel-disjoint" / "team.json"
+        impl_barrier = threading.Barrier(2, timeout=3)
+        council_barrier = threading.Barrier(3, timeout=3)
+
+        def parallel_handler(task, prompt, _p, _tid, _b, _t, _cap, down):
+            if task["id"] == "impl_a":
+                impl_barrier.wait()
+                return self.response({"summary": "A", "files": [{"path": "a.py", "content": "A = 1\n"}]})
+            if task["id"] == "impl_b":
+                impl_barrier.wait()
+                return self.response({"summary": "B", "files": [{"path": "b.py", "content": "B = 2\n"}]})
+            if ".council." in task["id"]:
+                council_barrier.wait()
+                m = task["requestedModel"]
+                return {"attempts": [{"model": m, "outcome": "succeeded"}], "selected": {"model": m}, "status": "succeeded", "text": json.dumps({"approve": True, "reason": "parallel ok", "suggestions": []})}
+            return {"attempts": [{"model": "orig-rev", "outcome": "succeeded"}], "status": "succeeded", "text": json.dumps({"approved": False, "findings": ["Trigger council"]})}
+
+        inv = self._council_invoker(parallel_handler, primary_ids=["c-1", "c-2", "c-3"], backups=["b-1"])
+        result = team.execute_team(plan_par, state_par, invoke=inv, max_requests=8, max_workers=3)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["settings"]["maxWorkers"], 3)
+        self.assertEqual((self.project / "a.py").read_text(encoding="utf-8"), "A = 1\n")
+        self.assertEqual((self.project / "b.py").read_text(encoding="utf-8"), "B = 2\n")
+        self.assertEqual(result["tasks"]["review"]["council"]["tally"]["approve"], 3)
+
+    def test_overlapping_owned_files_tasks_stay_serialized(self):
+        import threading
+
+        (self.project / "shared.py").write_text("S = 0\n", encoding="utf-8")
+        plan_overlap = {
+            "schemaVersion": 1,
+            "project": str(self.project),
+            "taskId": "overlap-serial",
+            "goal": "Serialize overlapping input/owned files",
+            "tasks": [
+                {
+                    "id": "impl_1", "kind": "implement", "role": "coding_implementer",
+                    "goal": "First edit", "dependsOn": [], "inputFiles": ["requirements.md", "shared.py"],
+                    "ownedFiles": ["shared.py"], "checks": [[sys.executable, "-c", "print('ok1')"]],
+                },
+                {
+                    "id": "impl_2", "kind": "implement", "role": "coding_implementer",
+                    "goal": "Second edit reading shared.py", "dependsOn": [], "inputFiles": ["requirements.md", "shared.py"],
+                    "ownedFiles": ["other.py"], "checks": [[sys.executable, "-c", "print('ok2')"]],
+                },
+                {
+                    "id": "review", "kind": "review", "role": "coding_reviewer",
+                    "goal": "Review shared and other", "dependsOn": ["impl_1", "impl_2"],
+                    "inputFiles": ["shared.py", "other.py"], "ownedFiles": [], "checks": [],
+                },
+            ],
+        }
+        state_overlap = self.project / ".task" / "overlap-serial" / "team.json"
+        lock = threading.Lock()
+        active_now = 0
+        max_seen = 0
+
+        def serial_check_handler(task, prompt, _p, _tid, _b, _t, _cap):
+            nonlocal active_now, max_seen
+            if task["kind"] == "review":
+                return {"attempts": [{"model": "rev-1", "outcome": "succeeded"}], "status": "succeeded", "text": json.dumps({"approved": True, "findings": []})}
+            with lock:
+                active_now += 1
+                max_seen = max(max_seen, active_now)
+            try:
+                if task["id"] == "impl_1":
+                    return self.response({"summary": task["id"], "files": [{"path": "shared.py", "content": "S = 1\n"}]})
+                return self.response({"summary": task["id"], "files": [{"path": "other.py", "content": "O = 2\n"}]})
+            finally:
+                with lock:
+                    active_now -= 1
+
+        res = team.execute_team(plan_overlap, state_overlap, invoke=serial_check_handler, max_requests=6, max_workers=3)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(max_seen, 1)
+
+    def test_manual_reviewer_auto_fallbacks_when_unresponsive(self):
+        self.output.unlink(missing_ok=True)
+        team.load_extension("review_settings").save(self.runtime, {
+            "mode": "manual", "model": "manual-dead",
+            "council": {"enabled": False, "selectionMode": "auto", "seatCount": 3, "trigger": "immediate", "passRule": "majority", "seats": []},
+        })
+        router = team.load_router()
+        config_dir = self.runtime / "codex-home"
+        config_dir.mkdir(parents=True, exist_ok=True)
+        (config_dir / "config.toml").write_text('model_provider = "local"\n', encoding="utf-8")
+        policy = {
+            "roles": [
+                {"id": "fast_worker", "minimumContext": 64000, "requireText": True, "requireTools": True, "preferredModels": ["impl-a"]},
+                {"id": "coding_reviewer", "minimumContext": 64000, "requireText": True, "requireTools": True, "preferredModels": ["manual-dead", "backup-reviewer"]},
+            ],
+            "negativePatterns": [],
+        }
+        models_raw = router.normalize_model_items([
+            {"id": name, "context_window": 256000, "supports_tools": True, "input_modalities": ["text"]}
+            for name in ("impl-a", "manual-dead", "backup-reviewer")
+        ], source="local")
+        settings_obj = router.ApiSettings(provider="local", base_url="http://127.0.0.1:1/v1", wire_api="responses")
+
+        def fake_req(cfg, path, *, payload=None, timeout=120):
+            m = payload["model"]
+            if m == "impl-a":
+                return {"model": m, "output_text": json.dumps({"summary": "ok", "files": [{"path": "feature.py", "content": "RESULT = 1\n"}]})}
+            if m == "manual-dead":
+                raise router.ApiRequestError("timed out", status=None, network_timeout=True)
+            if m == "backup-reviewer":
+                return {"model": m, "output_text": json.dumps({"approved": True, "findings": []})}
+            raise AssertionError(f"unexpected model: {m}")
+
+        plan_manual = copy.deepcopy(self.plan)
+        plan_manual["taskId"] = "manual-rev-fallback"
+        state_manual = self.project / ".task" / "manual-rev-fallback" / "team.json"
+        with (
+            patch.object(router, "load_api_settings", return_value=settings_obj),
+            patch.object(router, "load_catalog", return_value=models_raw),
+            patch.object(router, "fetch_live_models", return_value=models_raw),
+            patch.object(router, "load_policy", return_value=policy),
+            patch.object(router, "request_json", side_effect=fake_req),
+        ):
+            res = team.execute_team(plan_manual, state_manual, max_requests=8)
+        self.assertEqual(res["status"], "completed")
+        rev = res["tasks"]["review"]
+        self.assertEqual(rev["selected"]["model"], "backup-reviewer")
+        self.assertEqual(rev["selected"]["selectionLabel"], "指定·降级")
+        self.assertEqual([a["model"] for a in rev["attempts"]], ["manual-dead", "manual-dead", "backup-reviewer"])
+
 
 if __name__ == "__main__":
     unittest.main()

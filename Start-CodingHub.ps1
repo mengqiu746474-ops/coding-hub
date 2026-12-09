@@ -1,7 +1,7 @@
-param(
+﻿param(
     [Alias("Host")]
     [string]$ListenHost = "127.0.0.1",
-    [int]$Port = 8766,
+    [int]$Port = 8767,
     [string]$Token = ""
 )
 

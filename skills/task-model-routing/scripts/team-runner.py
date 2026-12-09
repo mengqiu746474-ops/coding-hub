@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from contextlib import contextmanager
 from functools import wraps
@@ -16,12 +17,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 FILE_LIMIT = 128 * 1024
 INPUT_LIMIT = 512 * 1024
 DEFAULT_MAX_REQUESTS = 8
 DEFAULT_MAX_AUTO_REWORKS = 1
+DEFAULT_MAX_WORKERS = 2
+MAX_WORKERS_CAP = 4
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}")
 REQUESTED_MODEL_PATTERNS = (
@@ -401,8 +405,14 @@ class RouterInvoker:
         self.router = load_router()
         self.session = None
         self.pool_counts = {"local": 0, "custom": 0}
+        self._lock = threading.RLock()
+        self._in_flight = 0
 
     def prepare(self, timeout):
+        with self._lock:
+            return self._prepare_locked(timeout)
+
+    def _prepare_locked(self, timeout):
         if self.session is not None:
             return
         router = self.router
@@ -489,10 +499,11 @@ class RouterInvoker:
         return self.router.load_health_state(health_path)
 
     def council_candidates(self, *, avoid_models=None, seat_count=3, ignore_health=False):
-        if self.session is None:
-            return None
-        policy, settings, models, health_state, _, _, _ = self.session
-        health = self.router.empty_health_state() if ignore_health else health_state
+        with self._lock:
+            if self.session is None:
+                return None
+            policy, settings, models, health_state, _, _, _ = self.session
+            health = self.router.empty_health_state() if ignore_health else copy.deepcopy(health_state)
         return load_extension("review_settings").preselect_council(
             models,
             policy,
@@ -503,126 +514,157 @@ class RouterInvoker:
         )
 
     def model_healthy(self, model_id, *, avoid_models=None):
-        if self.session is None or not isinstance(model_id, str) or not model_id:
-            return False, "模型目录尚未就绪"
-        policy, settings, models, health, _, _, alias_to_key = self.session
-        resolved = self.router._resolve_requested_model_name(
-            model_id, models, alias_to_key=alias_to_key
-        )
-        if resolved is None or resolved not in models:
-            return False, "模型不在当前目录中"
-        model = models[resolved]
-        if getattr(model, "execution_transport", "http-api") == "host-subagent":
-            return False, "宿主原生模型不可用于只读 API 议会席位"
-        avoid = {str(item) for item in (avoid_models or ()) if item}
-        if model.name in avoid or (getattr(model, "upstream_model", None) in avoid):
-            return False, "与当前实现或原否决审查模型相同"
-        review_role = next(
-            (role for role in policy.get("roles", []) if role.get("id") == "coding_reviewer"),
-            None,
-        )
-        if review_role is None:
-            return False, "未定义审查角色策略"
-        p_key = self.router.model_provider_key(model, settings.provider)
-        p_health = self.router.get_provider_health(health, p_key) or {}
-        p_blocked = p_health.get("state") in ("auth_error", "unauthorized")
-        m_health = p_health if p_blocked else self.router.get_model_health(health, p_key, model.name)
-        accepted, reason, _, _ = self.router.role_acceptance(review_role, model, m_health)
-        return (accepted, None if accepted else (reason or "当前处于冷却或不可用状态"))
+        with self._lock:
+            if self.session is None or not isinstance(model_id, str) or not model_id:
+                return False, "模型目录尚未就绪"
+            policy, settings, models, health, _, _, alias_to_key = self.session
+            resolved = self.router._resolve_requested_model_name(
+                model_id, models, alias_to_key=alias_to_key
+            )
+            if resolved is None or resolved not in models:
+                return False, "模型不在当前目录中"
+            model = models[resolved]
+            if getattr(model, "execution_transport", "http-api") == "host-subagent":
+                return False, "宿主原生模型不可用于只读 API 议会席位"
+            avoid = {str(item) for item in (avoid_models or ()) if item}
+            if model.name in avoid or (getattr(model, "upstream_model", None) in avoid):
+                return False, "与当前实现或原否决审查模型相同"
+            review_role = next(
+                (role for role in policy.get("roles", []) if role.get("id") == "coding_reviewer"),
+                None,
+            )
+            if review_role is None:
+                return False, "未定义审查角色策略"
+            p_key = self.router.model_provider_key(model, settings.provider)
+            p_health = self.router.get_provider_health(health, p_key) or {}
+            p_blocked = p_health.get("state") in ("auth_error", "unauthorized")
+            m_health = p_health if p_blocked else self.router.get_model_health(health, p_key, model.name)
+            accepted, reason, _, _ = self.router.role_acceptance(review_role, model, m_health)
+            return (accepted, None if accepted else (reason or "当前处于冷却或不可用状态"))
 
     def record_seat_failure(self, model_id, reason="unavailable"):
-        if self.session is None or not isinstance(model_id, str) or not model_id:
-            return
-        _, settings, models, health, _, _, alias_to_key = self.session
-        resolved = self.router._resolve_requested_model_name(
-            model_id, models, alias_to_key=alias_to_key
-        )
-        if resolved is None or resolved not in models:
-            return
-        model = models[resolved]
-        p_key = self.router.model_provider_key(model, settings.provider)
-        existing = self.router.get_model_health(health, p_key, model.name)
-        if existing is None or existing.get("state") == "healthy":
-            entry = self.router.health_record_for_http(None, reason=str(reason)[:300])
-            self.router.set_model_health(health, p_key, model.name, entry)
-            health_path = self.artifacts / "health.json"
-            inspect_path(health_path)
-            self.router.save_health_state(health_path, health)
+        with self._lock:
+            if self.session is None or not isinstance(model_id, str) or not model_id:
+                return
+            _, settings, models, health, _, _, alias_to_key = self.session
+            resolved = self.router._resolve_requested_model_name(
+                model_id, models, alias_to_key=alias_to_key
+            )
+            if resolved is None or resolved not in models:
+                return
+            model = models[resolved]
+            p_key = self.router.model_provider_key(model, settings.provider)
+            existing = self.router.get_model_health(health, p_key, model.name)
+            if existing is None or existing.get("state") == "healthy":
+                entry = self.router.health_record_for_http(None, reason=str(reason)[:300])
+                self.router.set_model_health(health, p_key, model.name, entry)
+                health_path = self.artifacts / "health.json"
+                inspect_path(health_path)
+                self.router.save_health_state(health_path, health)
 
     def __call__(self, task, prompt, project, task_id, budget, timeout, token_cap):
-        self.prepare(timeout)
-        router = self.router
-        checkpoint = self.artifacts / f"{task['id']}-checkpoint.json"
-        health_path = self.artifacts / "health.json"
-        inspect_path(checkpoint)
-        inspect_path(health_path)
-        policy, settings, models, health, custom_store, custom_providers, alias_to_key = self.session
-        split_cfg = custom_store.get("splitPolicy") or {}
-        raw_pool = str(
-            task.get("pool")
-            or (split_cfg.get("rolePools") or {}).get(task["role"])
-            or split_cfg.get("defaultPool")
-            or "auto"
-        ).strip().lower()
-        custom_http = isinstance(models, dict) and any(
-            getattr(m, "pool", "local") == "custom"
-            and getattr(m, "execution_transport", "http-api") == "http-api"
-            for m in models.values()
-        )
-        local_http = isinstance(models, dict) and any(
-            getattr(m, "pool", "local") == "local"
-            and getattr(m, "execution_transport", "http-api") == "http-api"
-            for m in models.values()
-        )
-        prefer_pool = None
-        if raw_pool == "host-native":
-            eff_pool = "local" if not custom_http else "auto"
-        elif not custom_http:
-            eff_pool = "local" if raw_pool in {"auto", "custom"} else raw_pool
-        else:
-            eff_pool = raw_pool
-            if eff_pool == "auto" and local_http and not task.get("requestedModel"):
-                if self.pool_counts["custom"] < self.pool_counts["local"]:
-                    prefer_pool = "custom"
-                elif self.pool_counts["local"] < self.pool_counts["custom"]:
-                    prefer_pool = "local"
-        result = router.execute_models(
-            policy, settings, models, role_id=task["role"], prompt=prompt,
-            project=project, task_id=task_id, checkpoint_path=checkpoint,
-            health_state=health, health_state_path=health_path, max_attempts=budget,
-            timeout=timeout, max_output_tokens_cap=token_cap, allow_muse=False,
-            modified_files=list(dict.fromkeys(task["inputFiles"] + task["ownedFiles"])),
-            member_id=task.get("memberId", task["id"]),
-            requested_model=task.get("requestedModel"),
-            avoid_models=task.get("avoidModels"),
-            pool=eff_pool,
-            prefer_pool=prefer_pool,
-            custom_providers=custom_providers,
-            alias_to_key=alias_to_key,
-            strict_requested=bool(task.get("strictRequested")),
-        )
-        # Persist hard model-level incompatibilities (HTTP 400) across tasks cleanly.
-        try:
-            shared_health_file = load_extension("runtime").state_dir() / "router-health.json"
-            incompat = [
-                (pk, mk, me)
-                for pk, pe in (health.get("providers") or {}).items()
-                for mk, me in ((pe or {}).get("models") or {}).items()
-                if isinstance(me, dict) and me.get("state") == "incompatible"
-            ]
-            if incompat:
-                shared_health = router.load_health_state(shared_health_file)
-                for pk, mk, me in incompat:
-                    router.set_model_health(shared_health, pk, mk, dict(me))
-                router.save_health_state(shared_health_file, shared_health)
-        except Exception:
-            pass
-        if isinstance(result, dict) and result.get("status") == "succeeded":
-            sel = result.get("selected") or {}
-            used_pool = sel.get("pool") or (
-                "custom" if sel.get("provider") in (custom_providers or {}) else "local"
+        with self._lock:
+            self._prepare_locked(timeout)
+            router = self.router
+            checkpoint = self.artifacts / f"{task['id']}-checkpoint.json"
+            health_path = self.artifacts / "health.json"
+            inspect_path(checkpoint)
+            inspect_path(health_path)
+            policy, settings, models, health, custom_store, custom_providers, alias_to_key = self.session
+            split_cfg = custom_store.get("splitPolicy") or {}
+            raw_pool = str(
+                task.get("pool")
+                or (split_cfg.get("rolePools") or {}).get(task["role"])
+                or split_cfg.get("defaultPool")
+                or "auto"
+            ).strip().lower()
+            custom_http = isinstance(models, dict) and any(
+                getattr(m, "pool", "local") == "custom"
+                and getattr(m, "execution_transport", "http-api") == "http-api"
+                for m in models.values()
             )
-            self.pool_counts["custom" if used_pool == "custom" else "local"] += 1
+            local_http = isinstance(models, dict) and any(
+                getattr(m, "pool", "local") == "local"
+                and getattr(m, "execution_transport", "http-api") == "http-api"
+                for m in models.values()
+            )
+            prefer_pool = None
+            if raw_pool == "host-native":
+                eff_pool = "local" if not custom_http else "auto"
+            elif not custom_http:
+                eff_pool = "local" if raw_pool in {"auto", "custom"} else raw_pool
+            else:
+                eff_pool = raw_pool
+                if eff_pool == "auto" and local_http and not task.get("requestedModel"):
+                    if self.pool_counts["custom"] < self.pool_counts["local"]:
+                        prefer_pool = "custom"
+                    elif self.pool_counts["local"] < self.pool_counts["custom"]:
+                        prefer_pool = "local"
+            self._in_flight += 1
+            concurrent_call = self._in_flight > 1
+            call_health = copy.deepcopy(health) if concurrent_call else health
+            call_health_path = None if concurrent_call else health_path
+            call_modified = list(dict.fromkeys(task["inputFiles"] + task["ownedFiles"]))
+            member_id = task.get("memberId", task["id"])
+            req_model = task.get("requestedModel")
+            avoid_models = task.get("avoidModels")
+            strict_req = bool(task.get("strictRequested"))
+        try:
+            result = router.execute_models(
+                policy, settings, models, role_id=task["role"], prompt=prompt,
+                project=project, task_id=task_id, checkpoint_path=checkpoint,
+                health_state=call_health, health_state_path=call_health_path, max_attempts=budget,
+                timeout=timeout, max_output_tokens_cap=token_cap, allow_muse=False,
+                modified_files=call_modified,
+                member_id=member_id,
+                requested_model=req_model,
+                avoid_models=avoid_models,
+                pool=eff_pool,
+                prefer_pool=prefer_pool,
+                custom_providers=custom_providers,
+                alias_to_key=alias_to_key,
+                strict_requested=strict_req,
+            )
+        finally:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
+
+        with self._lock:
+            if concurrent_call and isinstance(call_health, dict):
+                for pk, pe in (call_health.get("providers") or {}).items():
+                    if not isinstance(pe, dict):
+                        continue
+                    if isinstance(pe.get("providerStatus"), dict):
+                        router.set_provider_health(health, pk, dict(pe["providerStatus"]))
+                    for mk, me in (pe.get("models") or {}).items():
+                        if isinstance(me, dict):
+                            router.set_model_health(health, pk, mk, dict(me))
+                try:
+                    router.save_health_state(health_path, health)
+                except Exception:
+                    pass
+            # Persist hard model-level incompatibilities (HTTP 400) across tasks cleanly.
+            try:
+                shared_health_file = load_extension("runtime").state_dir() / "router-health.json"
+                incompat = [
+                    (pk, mk, me)
+                    for pk, pe in (health.get("providers") or {}).items()
+                    for mk, me in ((pe or {}).get("models") or {}).items()
+                    if isinstance(me, dict) and me.get("state") == "incompatible"
+                ]
+                if incompat:
+                    shared_health = router.load_health_state(shared_health_file)
+                    for pk, mk, me in incompat:
+                        router.set_model_health(shared_health, pk, mk, dict(me))
+                    router.save_health_state(shared_health_file, shared_health)
+            except Exception:
+                pass
+            if isinstance(result, dict) and result.get("status") == "succeeded":
+                sel = result.get("selected") or {}
+                used_pool = sel.get("pool") or (
+                    "custom" if sel.get("provider") in (custom_providers or {}) else "local"
+                )
+                self.pool_counts["custom" if used_pool == "custom" else "local"] += 1
         return result
 
 
@@ -1365,6 +1407,7 @@ def _synthesize_council_findings(initial_review, council_state):
 def execute_council_review(
     *, state, tasks, key, task, record, project, artifacts, invoke,
     max_requests, timeout, token_cap, initial_review, save_fn, state_path, manifest,
+    max_workers=1,
 ):
     settings_mod = load_extension("review_settings")
     council_cfg = settings_mod.council_config(task.get("reviewSettings") or state.get("reviewSettings"))
@@ -1501,16 +1544,18 @@ def execute_council_review(
     voted_slots = {v["slot"] for v in council_state["votes"] if isinstance(v, dict) and "slot" in v}
     router = load_router()
 
-    for idx, slot in enumerate(council_state["slots"]):
-        if idx in voted_slots or slot.get("status") == "reduced" or not slot.get("active"):
-            continue
-        while slot.get("active"):
-            remaining = max_requests - state["requestsUsed"]
-            if remaining <= 0:
-                roster_map[key] = copy.deepcopy(council_state["slots"])
-                record["status"] = "budget_exhausted"
-                save_fn(state_path, state)
-                return "budget_exhausted", None
+    def _run_seat(seat_spec):
+        idx, candidate, seat_task = seat_spec
+        return idx, candidate, invoke(
+            seat_task, council_prompt, project, f"{manifest['taskId']}--{key}.council.{idx}",
+            1, timeout, token_cap,
+        )
+
+    while True:
+        pending_specs = []
+        for idx, slot in enumerate(council_state["slots"]):
+            if idx in voted_slots or slot.get("status") == "reduced" or not slot.get("active"):
+                continue
             candidate = slot["active"]
             seat_task = {
                 **task,
@@ -1521,17 +1566,43 @@ def execute_council_review(
                 "strictRequested": True,
                 "avoidModels": sorted(avoid_models | (used_models - {candidate})),
             }
+            pending_specs.append((idx, candidate, seat_task))
+        if not pending_specs:
+            break
+        remaining = max_requests - state["requestsUsed"]
+        if remaining <= 0:
+            roster_map[key] = copy.deepcopy(council_state["slots"])
+            record["status"] = "budget_exhausted"
+            save_fn(state_path, state)
+            return "budget_exhausted", None
+        wave_limit = (
+            max(1, min(int(max_workers or 1), len(pending_specs)))
+            if remaining >= len(pending_specs)
+            else 1
+        )
+        wave = pending_specs[:wave_limit]
+        if len(wave) == 1:
             try:
-                reply = invoke(
-                    seat_task, council_prompt, project, f"{manifest['taskId']}--{key}.council.{idx}",
-                    1, timeout, token_cap,
-                )
+                wave_results = [_run_seat(wave[0])]
             except Exception as exc:
                 record["error"] = f"议会模型调用状态未知 ({type(exc).__name__})，需人工核对"
                 save_fn(state_path, state)
                 raise TeamError(record["error"]) from exc
+        else:
+            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                futures = [pool.submit(_run_seat, spec) for spec in wave]
+                try:
+                    wave_results = [fut.result() for fut in futures]
+                except Exception as exc:
+                    record["error"] = f"议会模型调用状态未知 ({type(exc).__name__})，需人工核对"
+                    save_fn(state_path, state)
+                    raise TeamError(record["error"]) from exc
+
+        for idx, candidate, reply in wave_results:
+            slot = council_state["slots"][idx]
             attempts = checked_list(reply.get("attempts"), "attempts")
-            if len(attempts) > remaining:
+            remaining_now = max_requests - state["requestsUsed"]
+            if len(attempts) > remaining_now:
                 raise TeamError("议会路由返回的请求数与团队预算不符，需人工核对")
             state["requestsUsed"] += len(attempts)
             for att in attempts:
@@ -1565,9 +1636,10 @@ def execute_council_review(
                     "reason": router.redact_text(vote_parsed["reason"]),
                     "suggestions": [router.redact_text(s) for s in vote_parsed["suggestions"]],
                 })
+                voted_slots.add(idx)
                 roster_map[key] = copy.deepcopy(council_state["slots"])
                 save_fn(state_path, state)
-                break
+                continue
 
             round_down[candidate] = err_msg or "unavailable"
             if hasattr(invoke, "record_seat_failure"):
@@ -1594,7 +1666,6 @@ def execute_council_review(
                     details={"slot": idx, "primary": slot["primary"], "reason": err_msg},
                 )
                 save_fn(state_path, state)
-                break
 
     votes = council_state["votes"]
     voted = len(votes)
@@ -1654,7 +1725,7 @@ def observe_team_execution(function):
 @observe_team_execution
 def execute_team(manifest, state_path, *, resume=False, max_requests=None,
                  timeout=None, token_cap=None, invoke=None, approval=None,
-                 manual_review=None):
+                 manual_review=None, max_workers=None):
     if manual_review is not None and type(manual_review) is not bool:
         raise TeamError("manual_review 必须是布尔值")
     project, tasks, order, declared = validate_plan(manifest, check_existing_owned=not resume)
@@ -1702,9 +1773,11 @@ def execute_team(manifest, state_path, *, resume=False, max_requests=None,
         max_requests = previous.get("maxRequests", DEFAULT_MAX_REQUESTS) if max_requests is None else max_requests
         timeout = previous.get("timeout", 40) if timeout is None else timeout
         token_cap = previous.get("maxOutputTokens", 1600) if token_cap is None else token_cap
+        max_workers = previous.get("maxWorkers", DEFAULT_MAX_WORKERS) if max_workers is None else max_workers
         if (type(max_requests) is not int or not 1 <= max_requests <= 100
-                or not 0 < timeout <= 600 or not 1 <= token_cap <= 32768):
-            raise TeamError("预算需要 max-requests 1–100、timeout 大于 0 且最多 600、max-output-tokens 1–32768")
+                or not 0 < timeout <= 600 or not 1 <= token_cap <= 32768
+                or type(max_workers) is not int or not 1 <= max_workers <= MAX_WORKERS_CAP):
+            raise TeamError(f"预算需要 max-requests 1–100、timeout 大于 0 且最多 600、max-output-tokens 1–32768、max-workers 1–{MAX_WORKERS_CAP}")
         if manual_review is None:
             saved_gate = previous.get("qualityGate", state.get("qualityGate"))
             if saved_gate is None:
@@ -1721,6 +1794,7 @@ def execute_team(manifest, state_path, *, resume=False, max_requests=None,
         state["settings"] = {
             "maxRequests": max_requests, "timeout": timeout, "maxOutputTokens": token_cap,
             "qualityGate": quality_gate, "maxAutoReworks": DEFAULT_MAX_AUTO_REWORKS,
+            "maxWorkers": max_workers,
         }
         if approval is not None:
             key, approved_digest = approval
@@ -1842,6 +1916,7 @@ def execute_team(manifest, state_path, *, resume=False, max_requests=None,
                     project=project, artifacts=artifacts, invoke=invoke,
                     max_requests=max_requests, timeout=timeout, token_cap=token_cap,
                     initial_review=initial_review, save_fn=save_state, state_path=state_path, manifest=manifest,
+                    max_workers=max_workers,
                 )
                 if verdict == "budget_exhausted":
                     continue
@@ -1866,12 +1941,59 @@ def execute_team(manifest, state_path, *, resume=False, max_requests=None,
             if budget <= 0:
                 record["status"] = "budget_exhausted"
                 continue
+            batch_specs = [(key, task, record)]
+            if max_workers > 1 and task["kind"] != "review":
+                claimed_owned = set(task["ownedFiles"])
+                claimed_inputs = set(task["inputFiles"])
+                reserved_total = budget
+                remaining_total = max_requests - state["requestsUsed"]
+                for cand_key in list(work):
+                    if len(batch_specs) >= max_workers:
+                        break
+                    cand_rec = state["tasks"][cand_key]
+                    cand_task = task_revision(tasks[cand_key], cand_rec)
+                    if cand_rec["status"] not in {"pending", "budget_exhausted"} or cand_task["kind"] == "review":
+                        continue
+                    if any(state["tasks"][dep]["status"] != "succeeded" for dep in cand_task["dependsOn"]):
+                        continue
+                    cand_owned = set(cand_task["ownedFiles"])
+                    cand_inputs = set(cand_task["inputFiles"])
+                    if (cand_owned & (claimed_owned | claimed_inputs)) or (cand_inputs & claimed_owned):
+                        continue
+                    cand_budget = min(3, remaining_total - reserved_total)
+                    if cand_budget <= 0:
+                        break
+                    claimed_owned |= cand_owned
+                    claimed_inputs |= cand_inputs
+                    reserved_total += cand_budget
+                    batch_specs.append((cand_key, cand_task, cand_rec))
+
+            for extra_key, _, _ in batch_specs[1:]:
+                if extra_key in work:
+                    work.remove(extra_key)
+
+            prepared_batch = []
             require_snapshot(project, state["files"])
-            try:
-                prompt = prepare_prompt(project, task, state, artifacts=artifacts)
-            except (TeamError, UnicodeError) as exc:
-                record.update(status="failed", error=load_router().redact_text(str(exc)))
-                save_state(state_path, state)
+            for b_key, b_task, b_rec in batch_specs:
+                if b_task["kind"] == "review":
+                    b_rec["reviewSettings"] = b_task["reviewSettings"]
+                b_budget = min(3, max_requests - state["requestsUsed"] - sum(item[3] for item in prepared_batch))
+                if b_budget <= 0:
+                    b_rec["status"] = "budget_exhausted"
+                    continue
+                try:
+                    b_prompt = prepare_prompt(project, b_task, state, artifacts=artifacts)
+                except (TeamError, UnicodeError) as exc:
+                    b_rec.update(status="failed", error=load_router().redact_text(str(exc)))
+                    save_state(state_path, state)
+                    continue
+                b_task["avoidModels"] = (
+                    review_avoid_models(tasks, state["tasks"], b_key)
+                    if b_task["kind"] == "review" else None
+                )
+                prepared_batch.append((b_key, b_task, b_rec, b_budget, b_prompt))
+
+            if not prepared_batch:
                 continue
 
             if prepare is not None:
@@ -1883,118 +2005,139 @@ def execute_team(manifest, state_path, *, resume=False, max_requests=None,
                     return state
                 prepare = None
                 require_snapshot(project, state["files"])
-            task["avoidModels"] = (
-                review_avoid_models(tasks, state["tasks"], key)
-                if task["kind"] == "review" else None
-            )
+
             state.pop("preflightError", None)
             state["status"] = "running"
-            record.update(status="running", reservedRequests=budget)
+            for _, _, b_rec, b_budget, _ in prepared_batch:
+                b_rec.update(status="running", reservedRequests=b_budget)
             save_state(state_path, state)
-            try:
-                reply = invoke(task, prompt, project, f"{manifest['taskId']}--{key}", budget, timeout, token_cap)
-            except Exception as exc:
-                # An exception does not establish how many POSTs reached the provider.
-                record["error"] = f"模型调用状态未知 ({type(exc).__name__})，需人工核对"
-                save_state(state_path, state)
-                raise TeamError(record["error"]) from exc
-            attempts = checked_list(reply.get("attempts"), "attempts")
-            if len(attempts) > budget or (reply["status"] == "succeeded" and not attempts):
-                raise TeamError("路由返回的请求数与团队预算不符，需人工核对")
-            state["requestsUsed"] += len(attempts)
-            record.pop("reservedRequests")
-            router = load_router()
-            record["attempts"] = router.redact_value(attempts)
-            if task["kind"] == "review":
-                record["routingWarnings"] = router.redact_value(reply.get("warnings", []))
-                record["selected"] = router.redact_value(reply.get("selected"))
-                record["sessionAction"] = router.redact_value(reply.get("sessionAction"))
-            if reply["status"] != "succeeded":
-                record.update(status="failed", error=f"模型路由: {router.redact_text(str(reply['status']))}")
-                save_state(state_path, state)
-                continue
-            try:
-                require_snapshot(project, state["files"])
-                result, proposal = model_result(task, reply.get("text"))
-                for name in proposal:
-                    if not (project / name).parent.is_dir():
-                        raise TeamError(f"提案文件的父目录须已存在: {name}")
-            except (TeamError, OSError, ValueError) as exc:
-                record.update(status="failed", error=router.redact_text(str(exc)))
-                state["status"] = "blocked"
-                state["blockedReason"] = "模型提案或项目状态未通过不可绕过的质量门"
-                block_descendants(state, tasks, key)
-                save_state(state_path, state)
-                return state
 
-            record["result"] = router.redact_value(result)
-            if task["kind"] == "review":
-                if result["approved"]:
-                    record["status"] = "succeeded"
+            def _run_member(item):
+                b_key, b_task, _, b_budget, b_prompt = item
+                return b_key, invoke(b_task, b_prompt, project, f"{manifest['taskId']}--{b_key}", b_budget, timeout, token_cap)
+
+            if len(prepared_batch) == 1:
+                try:
+                    batch_replies = [_run_member(prepared_batch[0])]
+                except Exception as exc:
+                    prepared_batch[0][2]["error"] = f"模型调用状态未知 ({type(exc).__name__})，需人工核对"
+                    save_state(state_path, state)
+                    raise TeamError(prepared_batch[0][2]["error"]) from exc
+            else:
+                with ThreadPoolExecutor(max_workers=len(prepared_batch)) as pool:
+                    futures = [pool.submit(_run_member, item) for item in prepared_batch]
+                    try:
+                        batch_replies = [fut.result() for fut in futures]
+                    except Exception as exc:
+                        for _, _, b_rec, _, _ in prepared_batch:
+                            b_rec["error"] = f"模型调用状态未知 ({type(exc).__name__})，需人工核对"
+                        save_state(state_path, state)
+                        raise TeamError(prepared_batch[0][2]["error"]) from exc
+
+            stop_for_manual = False
+            reschedule_pending = False
+            for (b_key, b_task, b_rec, b_budget, _), (_, reply) in zip(prepared_batch, batch_replies):
+                attempts = checked_list(reply.get("attempts"), "attempts")
+                if len(attempts) > b_budget or (reply["status"] == "succeeded" and not attempts):
+                    raise TeamError("路由返回的请求数与团队预算不符，需人工核对")
+                state["requestsUsed"] += len(attempts)
+                b_rec.pop("reservedRequests", None)
+                router = load_router()
+                b_rec["attempts"] = router.redact_value(attempts)
+                if b_task["kind"] == "review":
+                    b_rec["routingWarnings"] = router.redact_value(reply.get("warnings", []))
+                    b_rec["selected"] = router.redact_value(reply.get("selected"))
+                    b_rec["sessionAction"] = router.redact_value(reply.get("sessionAction"))
+                if reply["status"] != "succeeded":
+                    b_rec.update(status="failed", error=f"模型路由: {router.redact_text(str(reply['status']))}")
                     save_state(state_path, state)
                     continue
                 try:
-                    target_id = review_rework_target(tasks, key, order)
-                except TeamError as exc:
-                    record["status"] = "rejected"
+                    require_snapshot(project, state["files"])
+                    result, proposal = model_result(b_task, reply.get("text"))
+                    for name in proposal:
+                        if not (project / name).parent.is_dir():
+                            raise TeamError(f"提案文件的父目录须已存在: {name}")
+                except (TeamError, OSError, ValueError) as exc:
+                    b_rec.update(status="failed", error=router.redact_text(str(exc)))
                     state["status"] = "blocked"
-                    state["blockedReason"] = router.redact_text(str(exc))
-                    block_descendants(state, tasks, key)
+                    state["blockedReason"] = "模型提案或项目状态未通过不可绕过的质量门"
+                    block_descendants(state, tasks, b_key)
                     save_state(state_path, state)
                     return state
 
-                council_cfg = load_extension("review_settings").council_config(
-                    task.get("reviewSettings") or state.get("reviewSettings")
-                )
-                target_rec = state["tasks"][target_id]
-                rework_max = state.get("settings", {}).get("maxAutoReworks", DEFAULT_MAX_AUTO_REWORKS)
-                should_council = council_cfg["enabled"] and (
-                    council_cfg["trigger"] == "immediate"
-                    or target_rec.get("reworkCount", 0) >= rework_max
-                )
-                if should_council:
-                    initial_review = copy.deepcopy(result)
-                    verdict, council_findings = execute_council_review(
-                        state=state, tasks=tasks, key=key, task=task, record=record,
-                        project=project, artifacts=artifacts, invoke=invoke,
-                        max_requests=max_requests, timeout=timeout, token_cap=token_cap,
-                        initial_review=initial_review, save_fn=save_state, state_path=state_path, manifest=manifest,
-                    )
-                    if verdict == "budget_exhausted":
-                        continue
-                    if verdict == "approved":
-                        require_snapshot(project, state["files"])
-                        record["result"] = {"approved": True, "findings": council_findings}
-                        record["status"] = "succeeded"
+                b_rec["result"] = router.redact_value(result)
+                if b_task["kind"] == "review":
+                    if result["approved"]:
+                        b_rec["status"] = "succeeded"
                         save_state(state_path, state)
                         continue
-                    result = {"approved": False, "findings": council_findings}
+                    try:
+                        target_id = review_rework_target(tasks, b_key, order)
+                    except TeamError as exc:
+                        b_rec["status"] = "rejected"
+                        state["status"] = "blocked"
+                        state["blockedReason"] = router.redact_text(str(exc))
+                        block_descendants(state, tasks, b_key)
+                        save_state(state_path, state)
+                        return state
 
-                state, scheduled, halted = _finish_review_rejection(
-                    state, tasks, order, key, record, result["findings"],
-                    label="自动质量门：议会复审拒绝" if should_council else "自动质量门：只读审查拒绝",
-                    save_fn=save_state, state_path=state_path, router=router,
-                )
-                if halted:
-                    return state
-                if scheduled:
-                    work = [item for item in order
-                            if state["tasks"][item]["status"] == "pending"]
-                continue
-            proposal_path, proposal_digest = stage_proposal(artifacts, project, task, proposal, state["files"])
-            require_snapshot(project, state["files"])
-            record.update(status="awaiting_review", proposalSha256=proposal_digest,
-                          proposalManifest=str(proposal_path),
-                          proposalFiles={name: digest(data) for name, data in proposal.items()},
-                          qualityGate=quality_gate)
-            if quality_gate == "automatic":
-                approve_record(
-                    state, artifacts, task, record, state["files"],
-                    quality_gate="automatic",
-                )
-                work.insert(0, key)
-            save_state(state_path, state)
-            if quality_gate == "manual":
+                    council_cfg = load_extension("review_settings").council_config(
+                        b_task.get("reviewSettings") or state.get("reviewSettings")
+                    )
+                    target_rec = state["tasks"][target_id]
+                    rework_max = state.get("settings", {}).get("maxAutoReworks", DEFAULT_MAX_AUTO_REWORKS)
+                    should_council = council_cfg["enabled"] and (
+                        council_cfg["trigger"] == "immediate"
+                        or target_rec.get("reworkCount", 0) >= rework_max
+                    )
+                    if should_council:
+                        initial_review = copy.deepcopy(result)
+                        verdict, council_findings = execute_council_review(
+                            state=state, tasks=tasks, key=b_key, task=b_task, record=b_rec,
+                            project=project, artifacts=artifacts, invoke=invoke,
+                            max_requests=max_requests, timeout=timeout, token_cap=token_cap,
+                            initial_review=initial_review, save_fn=save_state, state_path=state_path, manifest=manifest,
+                            max_workers=max_workers,
+                        )
+                        if verdict == "budget_exhausted":
+                            continue
+                        if verdict == "approved":
+                            require_snapshot(project, state["files"])
+                            b_rec["result"] = {"approved": True, "findings": council_findings}
+                            b_rec["status"] = "succeeded"
+                            save_state(state_path, state)
+                            continue
+                        result = {"approved": False, "findings": council_findings}
+
+                    state, scheduled, halted = _finish_review_rejection(
+                        state, tasks, order, b_key, b_rec, result["findings"],
+                        label="自动质量门：议会复审拒绝" if should_council else "自动质量门：只读审查拒绝",
+                        save_fn=save_state, state_path=state_path, router=router,
+                    )
+                    if halted:
+                        return state
+                    if scheduled:
+                        reschedule_pending = True
+                    continue
+                proposal_path, proposal_digest = stage_proposal(artifacts, project, b_task, proposal, state["files"])
+                require_snapshot(project, state["files"])
+                b_rec.update(status="awaiting_review", proposalSha256=proposal_digest,
+                             proposalManifest=str(proposal_path),
+                             proposalFiles={name: digest(data) for name, data in proposal.items()},
+                             qualityGate=quality_gate)
+                if quality_gate == "automatic":
+                    approve_record(
+                        state, artifacts, b_task, b_rec, state["files"],
+                        quality_gate="automatic",
+                    )
+                    work.insert(0, b_key)
+                save_state(state_path, state)
+                if quality_gate == "manual":
+                    stop_for_manual = True
+            if reschedule_pending:
+                work = [item for item in order if state["tasks"][item]["status"] == "pending"]
+            if stop_for_manual:
                 break
         statuses = {record["status"] for record in state["tasks"].values()}
         state["status"] = (
@@ -2018,6 +2161,7 @@ def main(argv=None):
             command.add_argument("--max-requests", type=int)
             command.add_argument("--timeout", type=float)
             command.add_argument("--max-output-tokens", type=int)
+            command.add_argument("--max-workers", type=int)
             command.add_argument("--manual-review", action="store_true")
     approve = commands.add_parser("approve")
     approve.add_argument("--plan", required=True, type=Path)
@@ -2082,7 +2226,8 @@ def main(argv=None):
         state = execute_team(manifest, args.state, resume=args.command == "resume",
                              max_requests=args.max_requests, timeout=args.timeout,
                              token_cap=args.max_output_tokens,
-                             manual_review=True if args.manual_review else None)
+                             manual_review=True if args.manual_review else None,
+                             max_workers=args.max_workers)
         print(dump(state), end="")
         return 0 if state["status"] == "completed" else 1
     except (TeamError, OSError, ValueError, KeyError, TypeError) as exc:

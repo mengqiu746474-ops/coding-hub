@@ -2,6 +2,26 @@
 
 按项目要求和模型实际侧重分配工作。主代理负责目标、分工、审查与交付；各模型和 Muse 保持独立调用方式。子体定义职责，模型在当前入口允许时于分配任务时选择，不设永久排名或必经模型。
 
+## 仓库分支与安装指南（任务路由 vs 客户端汉化）
+
+本仓库（`https://github.com/mengqiu746474-ops/coding-hub.git`）按功能拆分为两个分支，**默认克隆只会拉取 `main` 分支（不含 Antigravity 客户端汉化）**：
+
+| 分支 | 定位 | 包含内容 | 安装 / 启动方式 |
+| --- | --- | --- | --- |
+| `main`（默认） | **任务路由（Coding Hub）** | 多模型路由、控制台（`127.0.0.1:8767`）、加密自定义 API 库、多线程团队运行器、多宿主插件 | `.\Start-CodingHub.ps1`（独立启动控制台）；安装插件运行 `Install-TeamSkill.ps1` |
+| `prism-workbench` | **综合工作台（Anti-Claude Prism Suite）** | **Antigravity 客户端汉化**、内嵌 `Anti-Claude v3.1.20` 内核、顶栏「✦ 棱镜」扩展、八合一工作台与多账号接力 | 见下方 `prism-workbench` 安装命令 |
+
+如需在朋友电脑上同时使用 **Antigravity 客户端汉化 + 综合工作台**，请单独拉取 `prism-workbench` 分支并执行安装：
+
+```bash
+git clone -b prism-workbench https://github.com/mengqiu746474-ops/coding-hub.git prism-workbench
+cd prism-workbench
+node install.mjs
+```
+
+- 安装完成后重启 Antigravity 桌面客户端即可生效（内置汉化默认开启）；
+- 若将两个分支都部署在同一台机器上，在综合工作台点击「任务路由」或「嵌入工作台」时会自动检测并按需拉起 `http://127.0.0.1:8767/`。
+
 ## 可选子体
 
 现已增加可自动触发的本地团队技能：安装 `Install-TeamSkill.ps1` 后，方案明确的本地开发任务由主代理自动拆分、启动执行并验收，用户无需逐次提醒分配模型。运行器按依赖自动校验提案、应用文件、执行检查和只读审查，失败在累计预算内自动返工一次；旧审核模式保留兼容。团队依赖宿主代理调用。见[自动团队说明](docs/automatic-team.md)和 `skills/coding-team-auto/SKILL.md`。
