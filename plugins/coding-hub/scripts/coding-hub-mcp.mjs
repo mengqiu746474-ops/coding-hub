@@ -154,8 +154,8 @@ export const TOOL_DEFINITIONS = [
   },
   { name: 'coding_hub_sync_powertools', description: '将本机 Agy Powertools 中已配置的自定义供应商同步到 custom-models.json（只引用 ID，不落盘明文密钥）。', inputSchema: objectSchema() },
   {
-    name: 'coding_hub_set_split_policy', description: '更新双池默认分流池、是否纳入宿主自有模型档位或按角色指定的目标池。',
-    inputSchema: objectSchema({ defaultPool: poolSchema, includeHostNative: booleanSchema, rolePools: objectSchema(Object.fromEntries(roles.map(role => [role, poolSchema]))) }),
+    name: 'coding_hub_set_split_policy', description: '更新双池默认分流池、是否纳入宿主自有模型档位、强制任务路由开关或按角色指定的目标池。',
+    inputSchema: objectSchema({ defaultPool: poolSchema, includeHostNative: booleanSchema, forceRouting: booleanSchema, rolePools: objectSchema(Object.fromEntries(roles.map(role => [role, poolSchema]))) }),
   },
   {
     name: 'coding_hub_upsert_provider',
@@ -254,6 +254,7 @@ function routerArgs(name, args) {
       const flags = ['custom-models', 'set-split'];
       if (args.defaultPool !== undefined) flags.push('--default-pool', args.defaultPool);
       if (args.includeHostNative !== undefined) flags.push('--include-host-native', args.includeHostNative ? 'true' : 'false');
+      if (args.forceRouting !== undefined) flags.push('--force-routing', args.forceRouting ? 'true' : 'false');
       for (const [role, pool] of Object.entries(args.rolePools ?? {})) flags.push('--role-pool', `${role}=${pool}`);
       return flags;
     }

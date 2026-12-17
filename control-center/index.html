@@ -485,6 +485,10 @@
                   <input id="custom-include-host-native" type="checkbox" checked>
                   <span>自动检测当前宿主（Antigravity / WorkBuddy / Codex / Pi / Claude Code）并将其原生或本地套餐模型纳入本地自有池</span>
                 </label>
+                <label class="review-mode-choice">
+                  <input id="custom-force-routing" type="checkbox" checked>
+                  <span>开启强制任务路由（除非外接/自定义模型池连续无响应或不可用，否则每轮自动注入路由约束，禁止主对话模型直接包办，必须先调用 coding_hub_route 并拆分派发）</span>
+                </label>
                 <div class="custom-role-row">
                   <label for="custom-default-pool">默认路由池</label>
                   <select id="custom-default-pool">

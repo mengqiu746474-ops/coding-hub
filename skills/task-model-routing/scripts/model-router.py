@@ -4132,6 +4132,7 @@ def custom_models_main(argv: list[str]) -> int:
     rem_p.add_argument("--id", required=True)
     split_p = sub.add_parser("set-split", help="设置角色对应的模型池拆分规则")
     split_p.add_argument("--include-host-native", choices=("true", "false"))
+    split_p.add_argument("--force-routing", choices=("true", "false"))
     split_p.add_argument("--default-pool", choices=("auto", "custom", "local", "local-gateway", "host-native"))
     split_p.add_argument("--role-pool", action="append", default=[], help="role=pool，可重复")
     fetch_p = sub.add_parser("fetch-models", help="拉取自定义供应商上游模型列表")
@@ -4229,6 +4230,8 @@ def custom_models_main(argv: list[str]) -> int:
         split_policy = dict(store.get("splitPolicy") or cm.default_split_policy())
         if args.include_host_native is not None:
             split_policy["includeHostNative"] = args.include_host_native == "true"
+        if args.force_routing is not None:
+            split_policy["forceRouting"] = args.force_routing == "true"
         if args.default_pool is not None:
             split_policy["defaultPool"] = args.default_pool
         role_pools = dict(split_policy.get("rolePools") or {})

@@ -28,6 +28,14 @@ node install.mjs
 
 Coding Hub 控制台按“项目名称 → 聊天标题 → 子代理”展示模型与运行记录，并保留用户指定模型的标识。新版预览为 [127.0.0.1:8767](http://127.0.0.1:8767/)，可双击 `Open-CodingHub-Preview.url` 打开。历史记录与真实运行状态分别标明；使用方法和采集范围见[控制台说明](docs/control-center.md)。
 
+### 强制任务路由开关
+
+Antigravity 插件默认开启 **强制任务路由**（`forceRouting: true`）：每轮对话开始前会通过 `PreInvocation` 钩子注入路由约束——除非工作台外接/自定义模型池连续无响应或不可用，否则禁止主对话模型直接包办，必须先调用 `coding_hub_route` 并按任务拆分给对应模型执行。使用者可根据需要随时切换：
+
+- **图形界面开关（推荐）**：打开控制台 `http://127.0.0.1:8767/` → **自定义模型** → **自定义池与本地自有池拆分策略** → 勾选或取消 **「开启强制任务路由」** 并保存（下一轮对话即时生效，无需重启）。
+- **命令行 / MCP 开关**：调用 `coding_hub_set_split_policy` 传入 `forceRouting: false/true`，或运行 `python skills/task-model-routing/scripts/model-router.py set-split --force-routing false`。
+- **临时环境变量覆盖**：设置 `CODING_HUB_FORCE_ROUTING=0`（关闭）或 `1`（开启）。
+
 控制台“审查设置”支持自动选择或手动指定最终审查模型，指定模型不可用时在请求预算内自动改选合格候选。项目任务按活跃和不活跃分组，同一项目中的不同聊天可分别显示；不活跃默认折叠，未知状态继续保留。见[审查模型设置](docs/review-settings.md)。
 
 “Muse 浏览器”页可保存本机调试端口、选择默认浏览器或 Chrome/Edge，并按需唤醒专用登录窗口；浏览器、登录和输入框状态分别显示。它与云端文本、媒体路由分别接线。使用与恢复见[Muse 浏览器通道](docs/muse-browser.md)。

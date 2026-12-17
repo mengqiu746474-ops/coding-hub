@@ -61,6 +61,7 @@ HOST_NATIVE_MODELS: tuple[dict[str, Any], ...] = host_models.ANTIGRAVITY_MODELS
 def default_split_policy() -> dict[str, Any]:
     return {
         "includeHostNative": True,
+        "forceRouting": True,
         "defaultPool": "auto",
         "rolePools": {role: "auto" for role in KNOWN_ROLES},
     }
@@ -378,6 +379,9 @@ def validate_split_policy(raw: Any) -> dict[str, Any]:
     include_host = defaults["includeHostNative"] if raw.get("includeHostNative") is None else raw.get("includeHostNative")
     if type(include_host) is not bool:
         raise ValueError("includeHostNative 必须是布尔值")
+    force_routing = defaults["forceRouting"] if raw.get("forceRouting") is None else raw.get("forceRouting")
+    if type(force_routing) is not bool:
+        raise ValueError("forceRouting 必须是布尔值")
     default_pool = str(raw.get("defaultPool") or "auto").strip().lower()
     if default_pool not in POOL_CHOICES:
         raise ValueError(f"defaultPool 必须是 {', '.join(POOL_CHOICES)} 之一")
@@ -394,6 +398,7 @@ def validate_split_policy(raw: Any) -> dict[str, Any]:
         role_pools[role_id] = norm
     return {
         "includeHostNative": include_host,
+        "forceRouting": force_routing,
         "defaultPool": default_pool,
         "rolePools": role_pools,
     }

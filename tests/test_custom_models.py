@@ -1159,6 +1159,19 @@ const response = (ok, payload) => ({ ok, status: ok ? 200 : 500, json: async () 
         self.assertEqual([a["model"] for a in res2["attempts"]], ["deepseek-v4-pro"])
         self.assertEqual(called_models, ["deepseek-v4-pro"])
 
+    def test_split_policy_force_routing_default_and_toggle(self):
+        defaults = custom_models.default_split_policy()
+        self.assertTrue(defaults["forceRouting"])
+
+        validated_default = custom_models.validate_split_policy({})
+        self.assertTrue(validated_default["forceRouting"])
+
+        validated_off = custom_models.validate_split_policy({"forceRouting": False})
+        self.assertFalse(validated_off["forceRouting"])
+
+        with self.assertRaises(ValueError):
+            custom_models.validate_split_policy({"forceRouting": "yes"})
+
 
 if __name__ == "__main__":
     unittest.main()

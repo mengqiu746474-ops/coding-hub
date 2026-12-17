@@ -1456,6 +1456,54 @@ sys.exit(module.main(sys.argv[2:]))
             ).read_text(encoding="utf-8").endswith("ran")
         )
 
+    def test_preinvocation_hook_respects_force_routing_toggle(self):
+        import shutil
+
+        hook_entry = PLUGIN_ROOT / "hooks" / "hook-entry.mjs"
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub_root = Path(tmp)
+            payload = json.dumps({
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "lastUserInput": "帮我重构登录模块",
+                "conversationId": "conv-toggle-test",
+            })
+
+            env_on = os.environ.copy()
+            env_on["CODING_HUB_ROOT"] = str(hub_root)
+            env_on.pop("CODING_HUB_FORCE_ROUTING", None)
+            (hub_root / "custom-models.json").write_text(
+                json.dumps({"schemaVersion": 1, "splitPolicy": {"forceRouting": True}}),
+                encoding="utf-8",
+            )
+            res_on = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=payload, capture_output=True, text=True, encoding="utf-8", env=env_on, check=True,
+            )
+            parsed_on = json.loads(res_on.stdout)
+            self.assertIn("injectSteps", parsed_on)
+            self.assertIn("强制任务路由已开启", parsed_on["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            (hub_root / "custom-models.json").write_text(
+                json.dumps({"schemaVersion": 1, "splitPolicy": {"forceRouting": False}}),
+                encoding="utf-8",
+            )
+            res_off = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=payload, capture_output=True, text=True, encoding="utf-8", env=env_on, check=True,
+            )
+            self.assertEqual(json.loads(res_off.stdout), {})
+
+            env_override = dict(env_on)
+            env_override["CODING_HUB_FORCE_ROUTING"] = "1"
+            res_env = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=payload, capture_output=True, text=True, encoding="utf-8", env=env_override, check=True,
+            )
+            self.assertIn("injectSteps", json.loads(res_env.stdout))
+
 
 if __name__ == "__main__":
     unittest.main()

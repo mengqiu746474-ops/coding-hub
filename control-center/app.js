@@ -2594,6 +2594,9 @@ function renderCustomRolePools(splitPolicy) {
   const container = el("custom-role-pools");
   const rolePools = splitPolicy?.rolePools && typeof splitPolicy.rolePools === "object" ? splitPolicy.rolePools : {};
   el("custom-include-host-native").checked = splitPolicy?.includeHostNative !== false;
+  if (el("custom-force-routing")) {
+    el("custom-force-routing").checked = splitPolicy?.forceRouting !== false;
+  }
   el("custom-default-pool").value = splitPolicy?.defaultPool || "auto";
   const rows = Object.keys(customRoleLabels).map(roleId => {
     const row = node("div", undefined, "custom-role-row");
@@ -3099,6 +3102,7 @@ async function submitCustomSplitPolicy(event) {
   }
   const splitPolicy = {
     includeHostNative: el("custom-include-host-native").checked === true,
+    forceRouting: el("custom-force-routing") ? el("custom-force-routing").checked === true : true,
     defaultPool: el("custom-default-pool").value || "auto",
     rolePools,
   };
