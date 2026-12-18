@@ -28,13 +28,20 @@ node install.mjs
 
 Coding Hub 控制台按“项目名称 → 聊天标题 → 子代理”展示模型与运行记录，并保留用户指定模型的标识。新版预览为 [127.0.0.1:8767](http://127.0.0.1:8767/)，可双击 `Open-CodingHub-Preview.url` 打开。历史记录与真实运行状态分别标明；使用方法和采集范围见[控制台说明](docs/control-center.md)。
 
-### 强制任务路由开关
+### 强制任务路由开关（支持按收紧度分层）
 
-Antigravity 插件默认开启 **强制任务路由**（`forceRouting: true`）：每轮对话开始前会通过 `PreInvocation` 钩子注入路由约束——除非工作台外接/自定义模型池连续无响应或不可用，否则禁止主对话模型直接包办，必须先调用 `coding_hub_route` 并按任务拆分给对应模型执行。使用者可根据需要随时切换：
+Antigravity 插件支持按收紧度三档切换 **强制任务路由**（默认 **轻度强制路由** `light`），保存后下一轮对话即时生效，无需重启：
 
-- **图形界面开关（推荐）**：打开控制台 `http://127.0.0.1:8767/` → **自定义模型** → **自定义池与本地自有池拆分策略** → 勾选或取消 **「开启强制任务路由」** 并保存（下一轮对话即时生效，无需重启）。
-- **命令行 / MCP 开关**：调用 `coding_hub_set_split_policy` 传入 `forceRouting: false/true`，或运行 `python skills/task-model-routing/scripts/model-router.py set-split --force-routing false`。
-- **临时环境变量覆盖**：设置 `CODING_HUB_FORCE_ROUTING=0`（关闭）或 `1`（开启）。
+| 档位 | 值 | 行为说明 |
+| --- | --- | --- |
+| **关** | `off` | 不自动注入强制路由约束，也不拦截原生子代理 |
+| **轻度强制路由**（默认） | `light` | 每轮开始前通过 `PreInvocation` 提示必须先调 `coding_hub_route` 并优先拆分给外接模型池；不硬拦截原生 `invoke_subagent` |
+| **重度强制路由** | `strict` | 每轮注入更强约束，且通过 `PreToolUse` **硬拦截**未先走 `coding_hub_route` / `coding_hub_execute` / `team-runner.py` 的非浏览器 `invoke_subagent`（避免退回本地模型；`browser` 子代理与无外接池时自动放行） |
+
+切换方式：
+- **图形界面开关（推荐）**：打开控制台 `http://127.0.0.1:8767/` → **自定义模型** → **自定义池与本地自有池拆分策略** → 在 **「强制任务路由」** 下拉框选择 `关` / `轻度强制路由` / `重度强制路由` 并保存。
+- **命令行 / MCP 开关**：调用 `coding_hub_set_split_policy` 传入 `forceRoutingMode: "off" | "light" | "strict"`，或运行 `python skills/task-model-routing/scripts/model-router.py set-split --force-routing-mode strict`。
+- **临时环境变量覆盖**：设置 `CODING_HUB_FORCE_ROUTING_MODE=off|light|strict`（或 `CODING_HUB_FORCE_ROUTING=0|1`）。
 
 控制台“审查设置”支持自动选择或手动指定最终审查模型，指定模型不可用时在请求预算内自动改选合格候选。项目任务按活跃和不活跃分组，同一项目中的不同聊天可分别显示；不活跃默认折叠，未知状态继续保留。见[审查模型设置](docs/review-settings.md)。
 

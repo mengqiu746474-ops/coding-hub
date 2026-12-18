@@ -19,7 +19,11 @@
 
 侧栏“自定义模型”集中管理手工新增的 OpenAI / Responses / Anthropic / Gemini 兼容渠道、`别名=上游模型` 映射，以及本机 `agy-powertools` 的只读同步（不落盘也不回显明文 API Key，状态保存在 `custom-models.json`）。支持通过分流策略与“预览路由拆分”查看并保存各角色目标池：当路由中已启用自定义 API 时，默认（`auto`）会与本地模型（本地网关及可选的宿主原生档位）混合分配任务；若路由中尚未配置或停用全部自定义 API，所有角色自动回退默认分配本地模型。
 
-同一卡片内的 **「开启强制任务路由」** 开关（默认开启，对应 `custom-models.json` 中的 `splitPolicy.forceRouting`）用于控制是否由 Antigravity `PreInvocation` 钩子在每轮对话前强制提醒并约束主模型先调用 `coding_hub_route` 再拆分派发给对应模型；取消勾选并保存后，下一轮对话立即停止注入强制路由约束，亦可随时重新勾选开启（或通过环境变量 `CODING_HUB_FORCE_ROUTING=0/1` 临时覆盖）。
+同一卡片内的 **「强制任务路由」** 分层开关（`splitPolicy.forceRoutingMode`，默认 `light`）提供三档收紧度，保存后下一轮对话立即生效：
+- **关（`off`）**：不注入每轮强制路由约束，也不拦截原生子代理；
+- **轻度强制路由（`light`，默认）**：每轮 `PreInvocation` 提示先调用 `coding_hub_route` 并拆分派发给对应模型，但不硬拦截原生 `invoke_subagent`；
+- **重度强制路由（`strict`）**：每轮注入更强约束，并在 `PreToolUse` 中硬拦截未先调用 `coding_hub_route` / `coding_hub_execute` / `team-runner.py` 的非浏览器 `invoke_subagent`（`browser` 子代理与外接池不可用时自动放行）。
+亦可通过环境变量 `CODING_HUB_FORCE_ROUTING_MODE=off|light|strict` 临时覆盖。
 
 “Muse 浏览器”显示浏览器连接、登录和输入框三个状态。在该页面可保存端口、选择浏览器和显式唤醒；
 页面可见时约每 5 秒只读更新状态，不覆盖正在编辑的端口，也不会自动打开浏览器。

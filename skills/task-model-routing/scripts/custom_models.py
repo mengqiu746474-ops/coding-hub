@@ -28,6 +28,7 @@ STORE_FILE = "custom-models.json"
 SECRETS_FILE = "custom-provider-secrets.json"
 SUPPORTED_PROTOCOLS = ("openai", "openai-responses", "anthropic", "gemini")
 POOL_CHOICES = ("auto", "custom", "local", "local-gateway", "host-native")
+FORCE_ROUTING_MODES = ("off", "light", "strict")
 KNOWN_ROLES = (
     "manager",
     "team_leader",
@@ -62,6 +63,7 @@ def default_split_policy() -> dict[str, Any]:
     return {
         "includeHostNative": True,
         "forceRouting": True,
+        "forceRoutingMode": "light",
         "defaultPool": "auto",
         "rolePools": {role: "auto" for role in KNOWN_ROLES},
     }
@@ -379,9 +381,21 @@ def validate_split_policy(raw: Any) -> dict[str, Any]:
     include_host = defaults["includeHostNative"] if raw.get("includeHostNative") is None else raw.get("includeHostNative")
     if type(include_host) is not bool:
         raise ValueError("includeHostNative 必须是布尔值")
-    force_routing = defaults["forceRouting"] if raw.get("forceRouting") is None else raw.get("forceRouting")
-    if type(force_routing) is not bool:
+    raw_mode = raw.get("forceRoutingMode")
+    raw_force = raw.get("forceRouting")
+    if raw_force is not None and type(raw_force) is not bool:
         raise ValueError("forceRouting 必须是布尔值")
+    if raw_mode is not None:
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in FORCE_ROUTING_MODES:
+            raise ValueError(f"forceRoutingMode 必须是 {', '.join(FORCE_ROUTING_MODES)} 之一")
+        force_routing_mode = raw_mode.strip().lower()
+        force_routing = force_routing_mode != "off"
+    elif raw_force is not None:
+        force_routing = raw_force
+        force_routing_mode = "light" if force_routing else "off"
+    else:
+        force_routing = defaults["forceRouting"]
+        force_routing_mode = defaults["forceRoutingMode"]
     default_pool = str(raw.get("defaultPool") or "auto").strip().lower()
     if default_pool not in POOL_CHOICES:
         raise ValueError(f"defaultPool 必须是 {', '.join(POOL_CHOICES)} 之一")
@@ -399,6 +413,7 @@ def validate_split_policy(raw: Any) -> dict[str, Any]:
     return {
         "includeHostNative": include_host,
         "forceRouting": force_routing,
+        "forceRoutingMode": force_routing_mode,
         "defaultPool": default_pool,
         "rolePools": role_pools,
     }

@@ -1162,15 +1162,28 @@ const response = (ok, payload) => ({ ok, status: ok ? 200 : 500, json: async () 
     def test_split_policy_force_routing_default_and_toggle(self):
         defaults = custom_models.default_split_policy()
         self.assertTrue(defaults["forceRouting"])
+        self.assertEqual(defaults["forceRoutingMode"], "light")
 
         validated_default = custom_models.validate_split_policy({})
         self.assertTrue(validated_default["forceRouting"])
+        self.assertEqual(validated_default["forceRoutingMode"], "light")
 
         validated_off = custom_models.validate_split_policy({"forceRouting": False})
         self.assertFalse(validated_off["forceRouting"])
+        self.assertEqual(validated_off["forceRoutingMode"], "off")
+
+        validated_strict = custom_models.validate_split_policy({"forceRoutingMode": "strict"})
+        self.assertTrue(validated_strict["forceRouting"])
+        self.assertEqual(validated_strict["forceRoutingMode"], "strict")
+
+        validated_mode_off = custom_models.validate_split_policy({"forceRouting": True, "forceRoutingMode": "off"})
+        self.assertFalse(validated_mode_off["forceRouting"])
+        self.assertEqual(validated_mode_off["forceRoutingMode"], "off")
 
         with self.assertRaises(ValueError):
             custom_models.validate_split_policy({"forceRouting": "yes"})
+        with self.assertRaises(ValueError):
+            custom_models.validate_split_policy({"forceRoutingMode": "invalid"})
 
 
 if __name__ == "__main__":

@@ -24,9 +24,25 @@
     ],
     "PreInvocation": [
       {
-        "type": "command",
-        "command": "node ./hooks/hook-entry.mjs --host auto",
-        "timeout": 5
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/hook-entry.mjs --host auto",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/hook-entry.mjs --host auto",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SubagentStart": [

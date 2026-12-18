@@ -1464,45 +1464,109 @@ sys.exit(module.main(sys.argv[2:]))
             self.skipTest("node is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             hub_root = Path(tmp)
-            payload = json.dumps({
+            pre_inv_payload = json.dumps({
                 "hookEventName": "PreInvocation",
                 "invocationNum": 0,
                 "lastUserInput": "帮我重构登录模块",
                 "conversationId": "conv-toggle-test",
             })
-
-            env_on = os.environ.copy()
-            env_on["CODING_HUB_ROOT"] = str(hub_root)
-            env_on.pop("CODING_HUB_FORCE_ROUTING", None)
-            (hub_root / "custom-models.json").write_text(
-                json.dumps({"schemaVersion": 1, "splitPolicy": {"forceRouting": True}}),
+            transcript = hub_root / "transcript.jsonl"
+            transcript.write_text(
+                json.dumps({"type": "USER_INPUT", "content": "帮我重构登录模块"}) + "\n",
                 encoding="utf-8",
             )
-            res_on = subprocess.run(
-                ["node", str(hook_entry), "--host", "auto"],
-                input=payload, capture_output=True, text=True, encoding="utf-8", env=env_on, check=True,
-            )
-            parsed_on = json.loads(res_on.stdout)
-            self.assertIn("injectSteps", parsed_on)
-            self.assertIn("强制任务路由已开启", parsed_on["injectSteps"][0]["systemMessage"]["systemMessage"])
+            pre_tool_payload = json.dumps({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "coding_investigator"}},
+                "transcriptPath": str(transcript),
+                "conversationId": "conv-toggle-test",
+            })
+            browser_tool_payload = json.dumps({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser"}},
+                "transcriptPath": str(transcript),
+                "conversationId": "conv-toggle-test",
+            })
 
+            env_base = os.environ.copy()
+            env_base["CODING_HUB_ROOT"] = str(hub_root)
+            env_base.pop("CODING_HUB_FORCE_ROUTING", None)
+            env_base.pop("CODING_HUB_FORCE_ROUTING_MODE", None)
+
+            # 1) light mode: PreInvocation injects light message, PreToolUse does not block
             (hub_root / "custom-models.json").write_text(
-                json.dumps({"schemaVersion": 1, "splitPolicy": {"forceRouting": False}}),
+                json.dumps({
+                    "schemaVersion": 1,
+                    "splitPolicy": {"forceRoutingMode": "light"},
+                    "providers": [{"id": "api", "enabled": True, "models": ["deepseek-v4-pro"]}],
+                }),
+                encoding="utf-8",
+            )
+            res_light = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=pre_inv_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
+            )
+            self.assertIn("轻度强制任务路由已开启", json.loads(res_light.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+            res_light_tool = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=pre_tool_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
+            )
+            self.assertEqual(json.loads(res_light_tool.stdout), {})
+
+            # 2) strict mode: PreInvocation injects strict message, PreToolUse denies non-browser invoke_subagent before routing
+            (hub_root / "custom-models.json").write_text(
+                json.dumps({
+                    "schemaVersion": 1,
+                    "splitPolicy": {"forceRoutingMode": "strict"},
+                    "providers": [{"id": "api", "enabled": True, "models": ["deepseek-v4-pro"]}],
+                }),
+                encoding="utf-8",
+            )
+            res_strict = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=pre_inv_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
+            )
+            self.assertIn("重度强制任务路由已开启", json.loads(res_strict.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
+            res_deny = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=pre_tool_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
+            )
+            self.assertEqual(json.loads(res_deny.stdout)["decision"], "deny")
+
+            # browser subagent is always allowed even in strict mode
+            res_browser = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=browser_tool_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
+            )
+            self.assertEqual(json.loads(res_browser.stdout), {})
+
+            # after coding_hub_route runs in the current turn, invoke_subagent is allowed in strict mode
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "TOOL_CALL", "name": "coding_hub_route"}) + "\n")
+            res_after_route = subprocess.run(
+                ["node", str(hook_entry), "--host", "auto"],
+                input=pre_tool_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
+            )
+            self.assertEqual(json.loads(res_after_route.stdout), {})
+
+            # 3) off mode: both PreInvocation and PreToolUse return {}
+            (hub_root / "custom-models.json").write_text(
+                json.dumps({"schemaVersion": 1, "splitPolicy": {"forceRoutingMode": "off"}}),
                 encoding="utf-8",
             )
             res_off = subprocess.run(
                 ["node", str(hook_entry), "--host", "auto"],
-                input=payload, capture_output=True, text=True, encoding="utf-8", env=env_on, check=True,
+                input=pre_inv_payload, capture_output=True, text=True, encoding="utf-8", env=env_base, check=True,
             )
             self.assertEqual(json.loads(res_off.stdout), {})
 
-            env_override = dict(env_on)
-            env_override["CODING_HUB_FORCE_ROUTING"] = "1"
+            env_override = dict(env_base)
+            env_override["CODING_HUB_FORCE_ROUTING_MODE"] = "strict"
             res_env = subprocess.run(
                 ["node", str(hook_entry), "--host", "auto"],
-                input=payload, capture_output=True, text=True, encoding="utf-8", env=env_override, check=True,
+                input=pre_inv_payload, capture_output=True, text=True, encoding="utf-8", env=env_override, check=True,
             )
-            self.assertIn("injectSteps", json.loads(res_env.stdout))
+            self.assertIn("重度强制任务路由已开启", json.loads(res_env.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"])
 
 
 if __name__ == "__main__":

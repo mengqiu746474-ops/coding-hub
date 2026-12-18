@@ -2594,8 +2594,9 @@ function renderCustomRolePools(splitPolicy) {
   const container = el("custom-role-pools");
   const rolePools = splitPolicy?.rolePools && typeof splitPolicy.rolePools === "object" ? splitPolicy.rolePools : {};
   el("custom-include-host-native").checked = splitPolicy?.includeHostNative !== false;
-  if (el("custom-force-routing")) {
-    el("custom-force-routing").checked = splitPolicy?.forceRouting !== false;
+  if (el("custom-force-routing-mode")) {
+    const mode = splitPolicy?.forceRoutingMode || (splitPolicy?.forceRouting === false ? "off" : "light");
+    el("custom-force-routing-mode").value = mode;
   }
   el("custom-default-pool").value = splitPolicy?.defaultPool || "auto";
   const rows = Object.keys(customRoleLabels).map(roleId => {
@@ -3100,9 +3101,11 @@ async function submitCustomSplitPolicy(event) {
     const select = el("custom-role-select-" + roleId);
     rolePools[roleId] = select?.value || "auto";
   }
+  const forceRoutingMode = el("custom-force-routing-mode")?.value || "light";
   const splitPolicy = {
     includeHostNative: el("custom-include-host-native").checked === true,
-    forceRouting: el("custom-force-routing") ? el("custom-force-routing").checked === true : true,
+    forceRouting: forceRoutingMode !== "off",
+    forceRoutingMode,
     defaultPool: el("custom-default-pool").value || "auto",
     rolePools,
   };
